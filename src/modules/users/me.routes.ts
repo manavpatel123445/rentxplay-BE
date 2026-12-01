@@ -7,9 +7,9 @@ import { toPublicUser } from "../auth/auth.service.ts";
 export const meRouter = Router();
 
 /** The logged-in user's own profile. */
-meRouter.get("/me", requireAuth, async (req, res) => {
+meRouter.get("/me", ...requireAuth, async (req, res) => {
+  // requireAuth has already turned away blocked and deleted accounts.
   const user = await prisma.user.findUnique({ where: { id: authOf(req).userId } });
-  if (!user || user.deletedAt) throw new HttpError(401, "UNAUTHENTICATED", "Log in to continue.");
-  if (user.blockedAt) throw new HttpError(403, "ACCOUNT_BLOCKED", "This account is blocked. Contact support to find out why.");
+  if (!user) throw new HttpError(401, "UNAUTHENTICATED", "Log in to continue.");
   res.json(toPublicUser(user));
 });

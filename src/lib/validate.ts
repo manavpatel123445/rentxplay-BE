@@ -2,7 +2,7 @@ import type { z } from "zod";
 import { HttpError } from "./http-error.ts";
 
 /**
- * Parses untrusted input with a Zod schema. On failure throws 400 `validation_failed`
+ * Parses untrusted input with a Zod schema. On failure throws 400 `VALIDATION_FAILED`
  * with one message per field (the first problem for each), ready for a form to show.
  */
 export function parseBody<S extends z.ZodType>(schema: S, input: unknown): z.output<S> {
@@ -16,3 +16,6 @@ export function parseBody<S extends z.ZodType>(schema: S, input: unknown): z.out
   }
   throw new HttpError(400, "VALIDATION_FAILED", "Some fields need fixing.", fields);
 }
+
+/** Same as parseBody, for `req.query` (every value arrives as a string). */
+export const parseQuery = parseBody;

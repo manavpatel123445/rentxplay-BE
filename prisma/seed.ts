@@ -7,6 +7,23 @@ import bcrypt from "bcryptjs";
 import type { UserRole } from "../src/generated/prisma/enums.ts";
 import { prisma } from "../src/lib/db.ts";
 
+/**
+ * Demo data includes an admin account with a shared password, so it must never reach production.
+ * Refuses NODE_ENV=production, and any database that isn't on this machine unless
+ * SEED_ALLOW_REMOTE=yes (for example a staging database that should show demo items).
+ */
+function refuseUnsafeTarget() {
+  if (process.env["NODE_ENV"] === "production") {
+    throw new Error("Refusing to seed demo data with NODE_ENV=production.");
+  }
+  const host = URL.parse(process.env["DATABASE_URL"] ?? "")?.hostname;
+  if (host === undefined) throw new Error("DATABASE_URL is not a valid URL.");
+  const local = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(host);
+  if (!local && process.env["SEED_ALLOW_REMOTE"] !== "yes") {
+    throw new Error(`Refusing to seed demo data into ${host}. Set SEED_ALLOW_REMOTE=yes if this is a staging database.`);
+  }
+}
+
 function seedPassword(): string {
   const value = process.env["SEED_PASSWORD"];
   if (!value || value.length < 8) throw new Error("Set SEED_PASSWORD in .env (8+ characters) before seeding.");
@@ -111,6 +128,7 @@ const items: SeedItem[] = [
 ];
 
 async function main() {
+  refuseUnsafeTarget();
   const passwordHash = await bcrypt.hash(seedPassword(), 12);
 
   for (const [g, group] of groups.entries()) {
@@ -157,7 +175,7 @@ async function main() {
     const saved = await prisma.item.upsert({ where: { slug: it.slug }, update: data, create: { slug: it.slug, ...data } });
 
     await prisma.itemPhoto.deleteMany({ where: { itemId: saved.id } });
-    await prisma.itemPhoto.create({ data: { itemId: saved.id, s3Key: `demo/items/${it.slug}.svg`, position: 0 } });
+    await prisma.itemPhoto.create({ data: { itemId: saved.id, s3Key: `items/${it.slug}.svg`, position: 0 } });
 
     await prisma.itemBlock.deleteMany({ where: { itemId: saved.id } });
     for (const [from, to] of it.blocks) {

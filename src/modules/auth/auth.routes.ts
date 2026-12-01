@@ -3,7 +3,7 @@ import { env } from "../../config/env.ts";
 import { HttpError } from "../../lib/http-error.ts";
 import { bodyEmail, readCookie } from "../../lib/request.ts";
 import { parseBody } from "../../lib/validate.ts";
-import { rateLimit } from "../../middlewares/rate-limit.ts";
+import { ipKey, rateLimit, refreshLimit } from "../../middlewares/rate-limit.ts";
 import { loginSchema, refreshSchema, signupSchema } from "./auth.schemas.ts";
 import { login, type PublicUser, signup } from "./auth.service.ts";
 import { revokeRefreshToken, rotateRefreshToken, signAccessToken } from "./tokens.ts";
@@ -39,24 +39,32 @@ function sendSession(res: Response, status: number, client: "web" | "mobile", se
   res.status(status).json(body);
 }
 
-// PRD NFR: login and sign-up allow 5 attempts per 15 minutes per IP and, separately, per email.
+// PRD NFR: 5 attempts per 15 minutes per email. Sign-up counts every attempt, per IP and per email.
+// Log-in counts only failed attempts, so many people behind one shared mobile IP can still log in,
+// while guessing passwords stays limited: 5 wrong tries per email, 20 per IP.
 const FIFTEEN_MINUTES = 15 * 60_000;
-const limits = (name: string) => [
-  rateLimit({ name: `${name}:ip`, limit: 5, windowMs: FIFTEEN_MINUTES, key: (req) => req.ip ?? "unknown" }),
-  rateLimit({ name: `${name}:email`, limit: 5, windowMs: FIFTEEN_MINUTES, key: bodyEmail }),
+const emailOf = (req: Request) => bodyEmail(req) || null;
+
+const signupLimits = [
+  rateLimit({ name: "signup:ip", limit: 5, windowMs: FIFTEEN_MINUTES, key: ipKey }),
+  rateLimit({ name: "signup:email", limit: 5, windowMs: FIFTEEN_MINUTES, key: emailOf }),
+];
+const loginLimits = [
+  rateLimit({ name: "login:ip", limit: 20, windowMs: FIFTEEN_MINUTES, key: ipKey, count: "failures" }),
+  rateLimit({ name: "login:email", limit: 5, windowMs: FIFTEEN_MINUTES, key: emailOf, count: "failures" }),
 ];
 
-authRouter.post("/signup", ...limits("signup"), async (req, res) => {
+authRouter.post("/signup", ...signupLimits, async (req, res) => {
   const input = parseBody(signupSchema, req.body);
   sendSession(res, 201, input.client, await signup(input, device(req)));
 });
 
-authRouter.post("/login", ...limits("login"), async (req, res) => {
+authRouter.post("/login", ...loginLimits, async (req, res) => {
   const input = parseBody(loginSchema, req.body);
   sendSession(res, 200, input.client, await login(input, device(req)));
 });
 
-authRouter.post("/refresh", async (req, res) => {
+authRouter.post("/refresh", refreshLimit, async (req, res) => {
   const input = parseBody(refreshSchema, req.body);
   const token = input.refreshToken ?? readCookie(req, REFRESH_COOKIE);
   if (!token) throw new HttpError(401, "INVALID_REFRESH_TOKEN", "Your session ended. Log in again.");

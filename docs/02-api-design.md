@@ -16,7 +16,7 @@ Phase labels follow the PRD: **MVP** ships first, **P2** is Phase 2.
 | Auth | `Authorization: Bearer <accessToken>` (JWT, 15 minutes). Refresh token: httpOnly `rx_refresh` cookie on web, request body on mobile |
 | Pagination | Cursor based: `?limit=20&cursor=<opaque>` → `{ "data": [...], "nextCursor": "…" \| null }`. `limit` max 50 |
 | Idempotency | `POST` endpoints that create bookings or payments take an `Idempotency-Key` header (UUID). A repeat with the same key returns the first response |
-| Rate limits | Login and OTP: 5 per 15 minutes per IP and per phone/email. Everything else: 100 per minute per user. Over the limit → `429` with `Retry-After` |
+| Rate limits | See [Rate limits](#rate-limits). Over the limit → `429 RATE_LIMITED` with `Retry-After` (seconds) |
 | CORS | Only the web origins in `CORS_ORIGINS`, with credentials |
 
 ### Responses
@@ -91,9 +91,9 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 
 - **Access token:** HS256 JWT, 15 minutes, in the response body. Clients keep it in memory only; its `exp` claim says when to refresh. `401 TOKEN_EXPIRED` means refresh now.
 - **Refresh token:** 32 random bytes, 30 days, stored only as a SHA-256 hash. Web: httpOnly, Secure, SameSite=Lax cookie `rx_refresh`, path `/api/v1/auth` (the auth routes under the API prefix), never readable by JavaScript. Mobile (Flutter): send `"client": "mobile"` on sign-up/login to get `refreshToken` in the body, and send it back as `{ "refreshToken" }`.
-- **Rotation:** each refresh revokes the old token and links it to the new one (`replaced_by`). If a revoked token is used again it was probably stolen, so every active token of that user is revoked and they log in again (`401 INVALID_REFRESH_TOKEN`).
+- **Rotation:** each refresh revokes the old token and links it to the new one (`replaced_by`). If a revoked token is used again it was probably stolen, so every active token of that user is revoked and they log in again (`401 INVALID_REFRESH_TOKEN`). Exception: within 30 seconds of its rotation, while the newer token is still active (no logout), a replaced token gets its own new token. Two tabs or a retried request refreshing at once then don't log the user out everywhere; the cost is that a stolen token replayed within those 30 seconds also works.
 
-**Rate limits:** sign-up and log-in each allow 5 attempts per 15 minutes **per IP** and, separately, **per email** → `429 RATE_LIMITED` with `Retry-After`. Kept in memory for now; moves to Redis before running more than one API instance.
+**Rate limits:** see [Rate limits](#rate-limits). Log-in counts only failed attempts.
 
 **Never logged:** passwords, password hashes, access or refresh tokens. Request bodies are not logged.
 
@@ -117,11 +117,13 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| GET | `/categories` | — | Active groups with their categories and `specSchema`. Cached in Redis for 1 hour |
+| GET | `/categories` | — | Active groups with their categories and `specSchema` → `{ data: [{ slug, name, categories: [{ id, slug, name, specSchema, rulesNote }] }] }`. `Cache-Control: public, max-age=300`. **Built** |
 
 ## Items — MVP (FR-06 to FR-12)
 
 ### Browsing
+
+All four are **built**. `:idOrSlug` takes the item's UUID or its slug; items that aren't `live` (or whose owner is blocked) answer `404 NOT_FOUND`. Search uses a case-insensitive word match for now (full-text index in P2), `sort=distance` and `near` are P2, and `distanceKm` is `null` until then. Availability defaults to the next 90 days (at most 366) and returns `{ from, to, unavailable: [{ from, to }] }` with inclusive ranges; a booking's return day is free. A quote with `addressId` needs a logged-in caller who owns the address. The radius is measured from the item's ~1 km grid square (lat/lng rounded to 0.01°), not its exact point, so repeated quotes can't pin down where the owner lives; the check is accurate to about 0.8 km. Search words match literally (`%` and `_` are not wildcards); dates must fall in 2000–2099.
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -172,7 +174,7 @@ Search result item (the shape the web `ItemCard` needs):
   "deliveryFeePaise": 10000, "depositPaise": 500000, "totalPaise": 642000 }
 ```
 
-Errors: `409 dates_taken`, `422 below_min_days` / `ABOVE_MAX_DAYS`, `422 outside_delivery_radius`, `422 delivery_not_offered`.
+Errors: `409 DATES_TAKEN`, `422 BELOW_MIN_DAYS` / `ABOVE_MAX_DAYS`, `422 OUTSIDE_DELIVERY_RADIUS`, `422 DELIVERY_NOT_OFFERED`.
 
 ### Owner's listings
 
@@ -182,7 +184,7 @@ Errors: `409 dates_taken`, `422 below_min_days` / `ABOVE_MAX_DAYS`, `422 outside
 | POST | `/items` | Bearer | Create a listing (MVP: `live` at once; P2: `pending_review`) |
 | PATCH | `/items/:id` | Owner | Edit. Price changes never affect existing bookings |
 | POST | `/items/:id/pause` · `/resume` | Owner | Hide or show without deleting |
-| DELETE | `/items/:id` | Owner | Soft delete; refused with `409 has_active_bookings` if any are active |
+| DELETE | `/items/:id` | Owner | Soft delete; refused with `409 HAS_ACTIVE_BOOKINGS` if any are active |
 | POST | `/uploads/item-photos` | Bearer | Get pre-signed S3 PUT URLs: `{ "count": 3, "contentTypes": ["image/jpeg", …] }` → `[{ "uploadUrl", "s3Key" }]` |
 | PUT | `/items/:id/photos` | Owner | Set photos and order from uploaded `s3Key`s (3–8) |
 | GET | `/items/:id/blocks` · POST · DELETE `/:blockId` | Owner | Block or unblock dates (FR-08) |
@@ -216,15 +218,15 @@ Create request body: `title`, `categoryId`, `description`, `inTheBox[]`, `condit
              "deliveryFeePaise": 10000, "depositPaise": 500000, "totalPaise": 642000 } }
 ```
 
-Server checks, in order: phone verified (`403 phone_not_verified`), not your own item, item `live`, pickup date not before today (Asia/Kolkata), dates valid and within min/max days, not overlapping blocked or active bookings, delivery address within radius. The price is computed on the server and copied to the booking; anything the client sends about price is ignored.
+Server checks, in order: phone verified (`403 PHONE_NOT_VERIFIED`), not your own item, item `live`, pickup date not before today (Asia/Kolkata), dates valid and within min/max days, not overlapping blocked or active bookings, delivery address within radius. The price is computed on the server and copied to the booking; anything the client sends about price is ignored.
 
 ### Allowed actions
 
-`GET /bookings/:id` returns `allowedActions` (for example `["approve", "reject"]`), so the app shows only buttons that will work. Every action endpoint returns the updated booking, or `409 invalid_transition` if the status has moved on.
+`GET /bookings/:id` returns `allowedActions` (for example `["approve", "reject"]`), so the app shows only buttons that will work. Every action endpoint returns the updated booking, or `409 INVALID_TRANSITION` if the status has moved on.
 
 | Action | Who | From → to | Side effects |
 | --- | --- | --- | --- |
-| approve | Owner | requested → approved | Locks the item row, checks blocks; overlap → `409 dates_taken`. Other `requested` bookings that now overlap are moved to `expired` with the note "dates taken". Notifies renter; payment due in 30 min |
+| approve | Owner | requested → approved | Locks the item row, checks blocks; overlap → `409 DATES_TAKEN`. Other `requested` bookings that now overlap are moved to `expired` with the note "dates taken". Notifies renter; payment due in 30 min |
 | reject | Owner | requested → rejected | Notifies renter |
 | cancel (renter) | Renter | requested/approved → cancelled | No charge yet, nothing to refund |
 | cancel (renter) | Renter | paid → cancelled | Rent refund: 100% if more than 48 h before pickup, 50% for 24–48 h, 0% under 24 h. Fees follow the rent; deposit always refunded |
@@ -310,6 +312,27 @@ All under `/admin`, role `admin` only.
 | `notify.send` | Any notification | Email (Nodemailer/SES) and FCM push |
 
 Jobs carry the booking's status at the time they were scheduled and do nothing if it has changed since, so a late job can never undo a newer action.
+
+## Rate limits
+
+Fixed windows kept in memory (`src/middlewares/rate-limit.ts`); they move to Redis before running more than one API instance, or each instance keeps its own count. "IP" means the client address with IPv6 grouped by its /64 network (one customer's block), so rotating addresses inside it doesn't reset a limit.
+
+| Scope | Limit | Counted by |
+| --- | --- | --- |
+| Every `/api/v1` route | 600 per minute | IP (high, because many people share one mobile-carrier IP; it only stops floods) |
+| Routes that read an access token (`requireAuth`, `optionalAuth`) | 100 per minute | User |
+| `POST /auth/signup` | 5 per 15 minutes, every attempt | IP, and separately email |
+| `POST /auth/login` | Failed attempts only: 20 per 15 minutes per IP, 5 per email | IP, email |
+| `POST /auth/refresh` | Invalid tokens only: 30 per 15 minutes | IP |
+| `GET /items` (search) | 120 per minute | User when logged in, else IP |
+| `POST /items/:id/quote` | 60 per minute | User when logged in, else IP |
+| `/health`, `/health/ready` | None, for load balancers | |
+
+"Failed attempts only" still holds a slot while each attempt runs and hands it back on success, so a burst of parallel guesses can't slip past. Side effect: more parallel attempts than the limit from one IP in the same instant get `429` until the others finish.
+
+Planned with their features: OTP send and verify (5 per 15 minutes per phone and per user), password reset, uploads, bookings and payments.
+
+`req.ip` is the real client only when `TRUST_PROXY` matches the proxies in front of the API (1 on Render alone, 2 with Cloudflare in front). Production refuses to start without it.
 
 ## Health and docs
 

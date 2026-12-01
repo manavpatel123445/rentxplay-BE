@@ -1,6 +1,6 @@
 # rentxplay-BE
 
-The RentXPlay API: Node.js + Express 5 + TypeScript. Express runtime with PostgreSQL through Prisma 7; feature modules (auth, items, bookings, payments) come next.
+The RentXPlay API: Node.js + Express 5 + TypeScript. Express runtime with PostgreSQL through Prisma 7. Built so far: auth, `/me`, categories and item browsing. Bookings and payments come next.
 
 ## Run it
 
@@ -37,8 +37,12 @@ Browse the data with `npm run db:studio` (http://localhost:5555).
 | `npm run build` | Compiles to `dist/` |
 | `npm start` | Runs the compiled build |
 | `npm run db:migrate` | Applies migrations (creates new ones after schema changes) |
-| `npm run db:seed` | Loads demo categories, users and items |
+| `npm run db:seed` | Loads demo categories, users and items (photos are served by the web app locally; see `MEDIA_BASE_URL`) |
 | `npm run db:studio` | Opens Prisma Studio to browse tables |
+
+## Production settings
+
+The API refuses to start with unsafe settings. `NODE_ENV` must be `development`, `test` or `production`. In production it also needs `TRUST_PROXY` (proxies in front: 1 on Render, 2 with Cloudflare), `CORS_ORIGINS` and `MEDIA_BASE_URL` with https addresses only, and `BCRYPT_COST` of 12 or more. See `.env.example`.
 
 ## Type safety
 
@@ -59,7 +63,14 @@ Browse the data with `npm run db:studio` (http://localhost:5555).
 | POST | `/api/v1/auth/login` | `{ email, password }` → `200`, same shape. Sign-up and log-in: 5 tries per 15 minutes per IP and per email |
 | POST | `/api/v1/auth/refresh` | Rotates the refresh token (cookie, or `{ refreshToken }` for mobile) → new access token |
 | POST | `/api/v1/auth/logout` | Revokes the refresh token, clears the cookie → `204` |
-| GET | `/api/v1/me` | `{ id, email, name, phone, phoneVerified }` (name and phone may be null). Needs `Authorization: Bearer <accessToken>` |
+| GET | `/api/v1/me` | `{ id, email, name, phone, phoneVerified }` (name and phone may be null). Needs `Authorization: Bearer <accessToken>`; blocked accounts get `403`, deleted ones `401` |
+| GET | `/api/v1/categories` | Active category groups with their categories and spec fields |
+| GET | `/api/v1/items` | Search: `q`, `group`, `category`, `area`, `from` + `to`, `delivery`, `maxPricePaise`, `sort`, `limit`, `cursor` → `{ data, nextCursor }` |
+| GET | `/api/v1/items/:idOrSlug` | Item detail with photos, owner's public profile and latest reviews |
+| GET | `/api/v1/items/:idOrSlug/availability` | Booked and blocked date ranges (`from`, `to` optional) |
+| POST | `/api/v1/items/:idOrSlug/quote` | `{ from, to, handover, addressId? }` → price breakdown in paise |
+
+Every `/api/v1` route is rate limited (600 per minute per IP, 100 per minute per logged-in user, tighter on auth, search and quote): see [Rate limits](docs/02-api-design.md#rate-limits). Over a limit → `429 RATE_LIMITED` with `Retry-After`.
 
 Mobile apps send `"client": "mobile"` on signup and login to get the refresh token in the body instead of a cookie. Full rules: [docs/02-api-design.md](docs/02-api-design.md#auth--mvp-fr-01-fr-02).
 
@@ -72,8 +83,11 @@ src/
   server.ts          starts the HTTP server, graceful shutdown
   app.ts             builds the Express app (used by tests later)
   config/env.ts      reads and checks environment variables
-  routes/            route handlers
-  middlewares/       404 and error handling
+  lib/               db client, errors, validation, pricing, dates, geo, pagination
+  middlewares/       auth guards, rate limits, 404 and error handling
+  modules/<name>/    feature routes, schemas, services and tests (auth, users, catalogue, items)
+  routes/            health checks
+  types/             Express request typing
 ```
 
 ## Design docs
@@ -81,4 +95,4 @@ src/
 - [Data model](docs/01-data-model.md): tables, enums, constraints (no double booking), indexes, booking lifecycle
 - [API design](docs/02-api-design.md): conventions, every endpoint by module, payments and webhooks, real-time events, background jobs, build order
 
-Planned next: Prisma + PostgreSQL on Supabase, Zod validation, then the auth, listings, bookings and payments modules under `/api/v1`.
+Planned next: owner listings (create, edit, photos, blocked dates), then bookings and payments under `/api/v1`.

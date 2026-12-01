@@ -280,7 +280,7 @@ Owner-blocked dates live in another table, so the exclusion constraint cannot se
 
 1. `SELECT … FROM items WHERE id = $1 FOR UPDATE` (serialises approvals for one item).
 2. Reject if any block overlaps: `from_date < booking.end_date AND to_date >= booking.start_date`.
-3. Update the booking to `approved`; the exclusion constraint rejects any overlap with another active booking (Postgres error `23P01` → API `409 dates_taken`).
+3. Update the booking to `approved`; the exclusion constraint rejects any overlap with another active booking (Postgres error `23P01` → API `409 DATES_TAKEN`).
 
 ## Indexes
 
@@ -324,7 +324,8 @@ Every change goes through one function, `transitionBooking(bookingId, toStatus, 
 ## Prisma notes
 
 - The `citext` and `btree_gist` extensions, the exclusion constraint and the `CHECK`s are hand-written at the top and bottom of the init migration (`prisma migrate dev --create-only`, then edit). A follow-up `migrate dev` produced an empty migration, so Prisma sees no drift.
-- Supabase needs `btree_gist`, `citext` and `pgcrypto` enabled (plus `postgis` in Phase 2), and RLS on every table with no policies.
+- Supabase needs `btree_gist`, `citext` and `pgcrypto` enabled (plus `postgis` in Phase 2). Row-level security is on for every table with no policies (migration `20261201090000_enable_row_level_security`), so Supabase's public Data API can't read anything; the API connects as the tables' owner and is not affected. **Every new table's migration must enable RLS too.**
+- `prisma/seed.ts` refuses `NODE_ENV=production` and any non-local database unless `SEED_ALLOW_REMOTE=yes`.
 - Two URLs: `DATABASE_URL` (pooled, port 6543, `?pgbouncer=true`) and `DIRECT_URL` (port 5432, migrations).
 
 ## Seed data
