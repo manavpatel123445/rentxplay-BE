@@ -5,6 +5,7 @@ import request from "supertest";
 import { z } from "zod";
 import { createApp } from "../app.ts";
 import { prisma } from "../lib/db.ts";
+import { settleBackground } from "../lib/background.ts";
 import { resetRateLimits } from "./rate-limit.ts";
 import { configureWebProxyForTests } from "./web-proxy.ts";
 
@@ -19,6 +20,8 @@ beforeEach(() => {
   resetRateLimits();
 });
 afterAll(async () => {
+  // Sign-ups send their verification email after responding; let that finish first.
+  await settleBackground();
   configureWebProxyForTests(undefined);
   await prisma.user.deleteMany({ where: { email: { startsWith: "test-proxy-", endsWith: "@rentxplay.test" } } });
   await prisma.$disconnect();

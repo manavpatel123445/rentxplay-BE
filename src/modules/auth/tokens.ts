@@ -59,7 +59,9 @@ export async function verifyAccessToken(token: string): Promise<AccessClaims> {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const hash = (token: string) => createHash("sha256").update(token).digest("hex");
+/** How random tokens (refresh tokens, emailed links) are stored: SHA-256, never the token itself. */
+export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
+const hash = hashToken;
 
 /**
  * Long-lived random token (30 days) for getting new access tokens. Only its hash is stored.

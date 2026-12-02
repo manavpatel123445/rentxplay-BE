@@ -71,7 +71,7 @@ erDiagram
 | `phone_verified_at` | timestamptz, null | Set by OTP (FR-02) |
 | `password_hash` | text, **null** | bcrypt, cost 12. Null for Google-only accounts |
 | `google_sub` | text, null, unique | Google's stable user id; the link to a Google account |
-| `email_verified_at` | timestamptz, null | When the email was proven to be the user's (Google sign-in; later an email link) |
+| `email_verified_at` | timestamptz, null | When the email was proven to be the user's (Google sign-in, the verification link, or a password reset link) |
 | `role` | `user_role` | Default `user` |
 | `kyc_status` | `kyc_status` | Mock KYC in Phase 2 (FR-05) |
 | `avatar_url` | text, null | S3 key |
@@ -93,6 +93,19 @@ erDiagram
 | `revoked_at` | timestamptz, null | Set on logout or reuse detection |
 | `replaced_by` | uuid, null | Next token in the rotation chain |
 | `user_agent`, `ip` | text, null | Shown in "your devices" later |
+
+**`email_tokens`** — one-time links emailed to a user. At most one per user and purpose: a new link replaces the old.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | uuid PK | |
+| `user_id` | uuid FK → users | Cascade delete |
+| `purpose` | `email_token_purpose` | `verify_email` (24 hours) or `reset_password` (30 minutes) |
+| `token_hash` | text, unique | SHA-256 of the token; the token itself is only in the email |
+| `email` | citext | The address it was sent to; the link proves only that address |
+| `expires_at` | timestamptz | |
+
+Deleted when used, so a link works once.
 
 OTP codes, rate-limit counters and login attempt counts live in **Redis** with TTLs, not in Postgres.
 

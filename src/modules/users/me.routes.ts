@@ -4,7 +4,7 @@ import { HttpError } from "../../lib/http-error.ts";
 import { rateLimit } from "../../middlewares/rate-limit.ts";
 import { authOf, requireAuth } from "../../middlewares/require-auth.ts";
 import { parseBody } from "../../lib/validate.ts";
-import { connectGoogle, toPublicUser } from "../auth/auth.service.ts";
+import { connectGoogle, resendVerificationEmail, toPublicUser } from "../auth/auth.service.ts";
 import { googleCodeLinkSchema, googleLinkSchema } from "../auth/auth.schemas.ts";
 import { exchangeGoogleCode, verifyGoogleIdToken } from "../auth/google.ts";
 
@@ -41,4 +41,12 @@ meRouter.post("/me/google", ...requireAuth, connectLimit, async (req, res) => {
 meRouter.post("/me/google/code", ...requireAuth, connectLimit, async (req, res) => {
   const input = parseBody(googleCodeLinkSchema, req.body);
   res.json(await connectGoogle(authOf(req).userId, await exchangeGoogleCode(input)));
+});
+
+/** A new verification email (the previous link stops working): 3 per 15 minutes per user. 202, no body. */
+const resendLimit = rateLimit({ name: "email:resend", limit: 3, windowMs: 15 * 60_000, key: (req) => req.auth?.userId ?? null });
+
+meRouter.post("/me/email/verification", ...requireAuth, resendLimit, async (req, res) => {
+  await resendVerificationEmail(authOf(req).userId);
+  res.status(202).end();
 });

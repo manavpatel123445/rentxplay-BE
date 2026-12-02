@@ -59,7 +59,9 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 | POST | `/auth/login` | — | Email + password | Built |
 | POST | `/auth/refresh` | refresh token | Rotate the refresh token; new access token | Built |
 | POST | `/auth/logout` | refresh token | Revoke the refresh token, clear the cookie | Built |
-| POST | `/auth/password/forgot` · `/auth/password/reset` | — | Emailed reset link | Later |
+| POST | `/auth/email/verify` | — | `{ token }` from the verification link → `{ email, emailVerified: true }` | Built |
+| POST | `/auth/password/forgot` | — | `{ email }` → always `202`, no body; emails a reset link if the account exists | Built |
+| POST | `/auth/password/reset` | — | `{ token, password }` from the reset link → `204`; every session ends | Built |
 | POST | `/auth/google` | — | (FR-03) Sign in or sign up with a Google ID token → `201` new account, `200` existing; same body and cookie as log-in | Built |
 
 **Validation** (Zod; the same rules and messages as the web app's `src/lib/auth/validate.ts`):
@@ -120,7 +122,16 @@ Not configured (`GOOGLE_CLIENT_IDS` empty) → `503 GOOGLE_SIGNIN_UNAVAILABLE`. 
 
 **Nonce.** `{ "idToken", "nonce" }`: the client creates a fresh random nonce (16–128 characters) for each sign-in, passes it to Google Sign-In, and sends it here; the token's `nonce` claim must match, so a token taken from one sign-in can't be replayed in another (`401 INVALID_GOOGLE_TOKEN`). Required for requests from the website server, optional for the mobile apps. Bad tokens: 20 per 15 minutes per IP. `GET /me` and every session body include `emailVerified`.
 
-**Password sign-ups still don't prove the email exists** (no email is sent yet). Email verification (a link sent on sign-up, `email_verified_at` set when clicked) needs an email service and is planned; until then, `emailVerified: false` tells the app to nudge the user, and the verified phone is required before booking.
+### Emailed links: verify email, reset password
+
+Emails go out through Resend (`RESEND_API_KEY`, `EMAIL_FROM`; required in production). Locally, without a key, the API prints each email, links included, to its console. Links point at the website (`WEB_APP_URL`): `/verify-email?token=…` and `/reset-password?token=…`. The website page sends the token to the API with a `POST`, so email scanners that open links can't use them up.
+
+- **Tokens:** 32 random bytes (43 base64url characters). Only the SHA-256 is stored (`email_tokens`). Each works **once**, only the **newest** link of each kind works, and a link only counts for the address it was sent to. Used, expired, replaced or unknown → `400 INVALID_LINK` ("This link has expired or was already used. Ask for a new one."); a malformed token → `400 VALIDATION_FAILED` (`fields.token`).
+- **Verify email:** sign-up sends the link (valid 24 hours) after responding, so a slow email service never delays or fails a sign-up. Using it sets `email_verified_at`; it works without being logged in (it may be opened on another device) and answers only `{ email, emailVerified: true }`, never the profile. `POST /me/email/verification` (Bearer) sends a new link → `202`; `409 EMAIL_ALREADY_VERIFIED`; `503 EMAIL_UNAVAILABLE` if the email service fails.
+- **Forgot password:** always `202` with no body, at once. The account lookup and the email happen after the response, so neither the answer nor its timing reveals which emails are registered. Blocked, deleted and unknown accounts get nothing. Google-only accounts get a "set a password" link (Google sign-in keeps working).
+- **Reset password:** the same password rules as sign-up. The new password is hashed **before** the link is used up, so a weak password (`400`) or a busy server (`503`) doesn't waste it. On success: the password changes, every session on every device ends (access tokens stop at once), the email counts as verified (the link proved the inbox is theirs), and a "your password was changed" email goes out. `204`: the website sends the user to log in.
+
+Password sign-ups are unverified until the link is used: `emailVerified: false` tells the app to nudge the user, and the verified phone is still required before booking.
 
 **The website calls the API from its server** (Next.js Server Actions / route handlers, a "backend for frontend"). It sends `"client": "mobile"` so tokens come back in the body, keeps them in its own httpOnly cookies, and never exposes them to browser JavaScript. Because every such request comes from the website server's address, it also sends:
 
@@ -147,7 +158,8 @@ Passwords are hashed with native bcrypt (`@node-rs/bcrypt`, cost 12) on libuv's 
 
 | Method | Path | Auth | Purpose | Status |
 | --- | --- | --- | --- | --- |
-| GET | `/me` | Bearer | `{ id, email, name: string \| null, phone: string \| null, phoneVerified: boolean }` | Built |
+| GET | `/me` | Bearer | `{ id, email, name: string \| null, phone: string \| null, phoneVerified: boolean, emailVerified: boolean }` | Built |
+| POST | `/me/email/verification` | Bearer | Send a new verification link (the old one stops working) → `202` | Built |
 | PATCH | `/me` | Bearer | `{ name }` (2–60 characters); later area, avatar | Later |
 | POST | `/me/phone` | Bearer | `{ phone }` (10-digit Indian mobile) → sends a 6-digit OTP | Later |
 | POST | `/me/phone/verify` | Bearer | `{ code }` → sets `phone` and `phoneVerifiedAt` | Later |
@@ -370,13 +382,16 @@ Fixed windows (`src/middlewares/rate-limit.ts`). With `REDIS_URL` set, counters 
 | `POST /auth/signup` | 5 per 15 minutes, every attempt | IP, and separately email |
 | `POST /auth/login` | Failed attempts (4xx) only: 5 per email from one IP, 30 per email from all IPs, 50 per IP | IP + email, email, IP |
 | `POST /auth/refresh` | Invalid tokens only: 30 per 15 minutes; calls with no token aren't counted | IP |
+| `POST /auth/password/forgot` | Every request: 10 per 15 minutes per IP; 5 per hour per email (no inbox flooding) | IP, email |
+| `POST /auth/email/verify`, `POST /auth/password/reset` | Failed attempts only: 20 per 15 minutes | IP |
+| `POST /me/email/verification` | 3 per 15 minutes | User |
 | `GET /items` (search) | 120 per minute | User when logged in, else IP |
 | `POST /items/:id/quote` | 60 per minute | User when logged in, else IP |
 | `/health`, `/health/ready` | None, for load balancers | |
 
 "Failed attempts only" counts 4xx answers; server errors (5xx) are handed back so a database outage locks nobody out. It still holds a slot while each attempt runs and hands it back on success, so a burst of parallel guesses can't slip past. Side effect: more parallel attempts than the limit from one IP in the same instant get `429` until the others finish.
 
-Planned with their features: OTP send and verify (5 per 15 minutes per phone and per user), password reset, uploads, bookings and payments.
+Planned with their features: OTP send and verify (5 per 15 minutes per phone and per user), uploads, bookings and payments.
 
 `req.ip` is the real client only when `TRUST_PROXY` matches the proxies in front of the API (1 on Render alone, 2 with Cloudflare in front). Production refuses to start without it.
 

@@ -88,5 +88,14 @@ export const googleCodeLinkSchema = googleCodeSchema.omit({ client: true });
 /** POST /me/google: the same token and nonce, without `client` (no new session is made). */
 export const googleLinkSchema = googleSchema.omit({ client: true });
 
+/** A token from an emailed link: 32 random bytes, base64url. */
+const LINK_MESSAGE = "This link is incomplete. Open it again from the email.";
+const linkToken = z.string({ error: LINK_MESSAGE }).regex(/^[A-Za-z0-9_-]{43}$/, LINK_MESSAGE);
+
+export const verifyEmailSchema = z.object({ token: linkToken });
+export const forgotPasswordSchema = z.object({ email });
+export const resetPasswordSchema = z.object({ token: linkToken, password: newPassword });
+
 export type SignupInput = z.output<typeof signupSchema>;
 export type LoginInput = z.output<typeof loginSchema>;
+export type ResetPasswordInput = z.output<typeof resetPasswordSchema>;

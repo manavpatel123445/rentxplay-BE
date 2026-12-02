@@ -6,8 +6,17 @@ import { bodyEmail, readCookie } from "../../lib/request.ts";
 import { parseBody } from "../../lib/validate.ts";
 import { ipKey, rateLimit } from "../../middlewares/rate-limit.ts";
 import { clientIpOf } from "../../middlewares/web-proxy.ts";
-import { googleCodeSchema, googleSchema, loginSchema, refreshSchema, signupSchema } from "./auth.schemas.ts";
-import { login, type PublicUser, signInWithGoogle, signup } from "./auth.service.ts";
+import {
+  forgotPasswordSchema,
+  googleCodeSchema,
+  googleSchema,
+  loginSchema,
+  refreshSchema,
+  resetPasswordSchema,
+  signupSchema,
+  verifyEmailSchema,
+} from "./auth.schemas.ts";
+import { login, type PublicUser, requestPasswordReset, resetPassword, signInWithGoogle, signup, verifyEmail } from "./auth.service.ts";
 import { exchangeGoogleCode, verifyGoogleIdToken } from "./google.ts";
 import { revokeRefreshToken, rotateRefreshToken, signAccessToken } from "./tokens.ts";
 
@@ -18,13 +27,13 @@ export const REFRESH_COOKIE = "rx_refresh";
 /**
  * httpOnly (JavaScript can't read it), Secure (HTTPS only; browsers treat http://localhost as
  * secure, so local dev still works), SameSite=Lax (not sent on cross-site POSTs).
- * Path is the auth routes under the API's /api/v1 prefix, so the cookie never goes anywhere else.
+ * Path is the auth routes under the API's base path (API_BASE_PATH), so the cookie never goes anywhere else.
  */
 const cookieOptions: CookieOptions = {
   httpOnly: true,
   secure: true,
   sameSite: "lax",
-  path: "/api/v1/auth",
+  path: `${env.apiBasePath}/auth`,
 };
 
 /** Aborted when the client goes away before we answer (closed tab, client timeout). */
@@ -154,5 +163,40 @@ authRouter.post("/logout", async (req, res) => {
   const token = input.refreshToken ?? readCookie(req, REFRESH_COOKIE);
   if (token) await revokeRefreshToken(token);
   res.clearCookie(REFRESH_COOKIE, cookieOptions);
+  res.status(204).end();
+});
+
+/**
+ * Emailed links. The tokens are 256-bit random, so guessing is hopeless; bad ones are still limited
+ * (20 per 15 minutes per IP) to keep scanners off. Successful uses aren't counted.
+ */
+const linkLimit = rateLimit({ name: "auth:link", limit: 20, windowMs: FIFTEEN_MINUTES, key: ipKey, count: "failures" });
+
+/** { token } from the verification email's link → { email, emailVerified: true }. */
+authRouter.post("/email/verify", linkLimit, async (req, res) => {
+  const input = parseBody(verifyEmailSchema, req.body);
+  res.json(await verifyEmail(input.token));
+});
+
+/**
+ * Every request counts, since every request may send an email: 10 per 15 minutes per IP, and 5 per
+ * hour per address, so nobody can flood someone's inbox with reset emails.
+ */
+const forgotLimits = [
+  rateLimit({ name: "forgot:ip", limit: 10, windowMs: FIFTEEN_MINUTES, key: ipKey }),
+  rateLimit({ name: "forgot:email", limit: 5, windowMs: 4 * FIFTEEN_MINUTES, key: emailOf }),
+];
+
+/** { email } → 202 with no body, whether or not the email has an account (see requestPasswordReset). */
+authRouter.post("/password/forgot", ...forgotLimits, (req, res) => {
+  const input = parseBody(forgotPasswordSchema, req.body);
+  requestPasswordReset(input.email);
+  res.status(202).end();
+});
+
+/** { token, password } from the reset link → 204; every session ends, so the user logs in again. */
+authRouter.post("/password/reset", linkLimit, async (req, res) => {
+  const input = parseBody(resetPasswordSchema, req.body);
+  await resetPassword(input, abortedWhenGone(res));
   res.status(204).end();
 });

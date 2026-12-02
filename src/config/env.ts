@@ -91,10 +91,25 @@ function readOrigins(name: string, fallback: string): string[] {
   return origins;
 }
 
+/**
+ * Where every API route lives (default /api/v1). One or more path segments, e.g. /api/v1 or /v2;
+ * a trailing slash is dropped. The website's API_URL and the apps must use the same path.
+ */
+function readBasePath(): string {
+  const raw = process.env.API_BASE_PATH?.trim() || "/api/v1";
+  const path = raw.replace(/\/+$/, "");
+  if (!/^(\/[A-Za-z0-9._-]+)+$/.test(path)) {
+    throw new Error(`API_BASE_PATH must be a path like /api/v1, got "${raw}".`);
+  }
+  return path;
+}
+
 export const env = {
   nodeEnv,
   isProduction,
   port: readInt("PORT", process.env.PORT, 4000, 1, 65_535),
+  /** Prefix of every API route; /health stays at the root for load balancers. */
+  apiBasePath: readBasePath(),
   /** Pooled connection the app uses (on Supabase: port 6543). */
   databaseUrl: required("DATABASE_URL"),
   /**
@@ -149,6 +164,17 @@ export const env = {
    * instance runs; without it each instance counts on its own and a deploy resets every count.
    */
   redisUrl: process.env.REDIS_URL || undefined,
+  email: {
+    /** The website, for the links in emails (/verify-email, /reset-password). https in production. */
+    webAppUrl: readOrigins("WEB_APP_URL", "http://localhost:3000")[0] ?? "http://localhost:3000",
+    /**
+     * Resend (resend.com) API key. Required in production, where forgotten-password links must really
+     * go out. Unset locally: emails are printed to the console instead.
+     */
+    resendApiKey: isProduction ? required("RESEND_API_KEY") : process.env.RESEND_API_KEY || undefined,
+    /** Sender, on a domain verified in Resend. resend.dev only delivers to the Resend account's own address. */
+    from: isProduction ? required("EMAIL_FROM") : process.env.EMAIL_FROM || "GearLoop <onboarding@resend.dev>",
+  },
   /** Comma-separated list of web origins allowed to call the API. */
   corsOrigins: readOrigins("CORS_ORIGINS", "http://localhost:3000"),
 } as const;

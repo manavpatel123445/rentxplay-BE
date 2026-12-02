@@ -9,6 +9,7 @@ import request from "supertest";
 import { z } from "zod";
 import { createApp } from "../../app.ts";
 import { prisma } from "../../lib/db.ts";
+import { settleBackground } from "../../lib/background.ts";
 import { resetRateLimits } from "../../middlewares/rate-limit.ts";
 
 const app = createApp();
@@ -69,6 +70,8 @@ beforeEach(() => {
 });
 
 afterAll(async () => {
+  // Sign-ups send their verification email after responding; let that finish first.
+  await settleBackground();
   await prisma.user.deleteMany({ where: { email: { startsWith: "test-", endsWith: "@rentxplay.test" } } });
   await prisma.$disconnect();
 });

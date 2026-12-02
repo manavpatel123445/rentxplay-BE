@@ -118,7 +118,7 @@ model User {
   passwordHash    String?   @map("password_hash")
   /// Google's stable user id ("sub"); the link between a Google account and this user.
   googleSub       String?   @unique @map("google_sub")
-  /// When we last had proof the user owns `email` (Google said email_verified; later: email link).
+  /// When we last had proof the user owns `email` (Google said email_verified, or an emailed link was used).
   emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(6)
   role            UserRole  @default(user)
   kycStatus       KycStatus @default(none) @map("kyc_status")
@@ -136,6 +136,7 @@ model User {
   updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   refreshTokens   RefreshToken[]
+  emailTokens     EmailToken[]
   addresses       Address[]
   items           Item[]
   rentals         Booking[]       @relation("renter")
@@ -171,6 +172,32 @@ model RefreshToken {
 
   @@index([userId])
   @@map("refresh_tokens")
+}
+
+/// What an emailed one-time link does.
+enum EmailTokenPurpose {
+  verify_email
+  reset_password
+
+  @@map("email_token_purpose")
+}
+
+/// One-time links emailed to a user (verify email, reset password). At most one per user and purpose.
+model EmailToken {
+  id        String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String            @map("user_id") @db.Uuid
+  purpose   EmailTokenPurpose
+  /// SHA-256 of the token; the token itself exists only in the email.
+  tokenHash String            @unique @map("token_hash")
+  /// The address the link was sent to: it proves ownership of that address only.
+  email     String            @db.Citext
+  expiresAt DateTime          @map("expires_at") @db.Timestamptz(6)
+  createdAt DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@map("email_tokens")
 }
 
 model Address {

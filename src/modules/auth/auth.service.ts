@@ -4,10 +4,14 @@ import { env } from "../../config/env.ts";
 import { Prisma, type User } from "../../generated/prisma/client.ts";
 import { prisma } from "../../lib/db.ts";
 import { HttpError } from "../../lib/http-error.ts";
+import { runInBackground } from "../../lib/background.ts";
+import { sendEmail } from "../../lib/mailer.ts";
 import { WorkQueue } from "../../lib/work-queue.ts";
-import type { LoginInput, SignupInput } from "./auth.schemas.ts";
+import type { EmailTokenPurpose } from "../../generated/prisma/enums.ts";
+import type { LoginInput, ResetPasswordInput, SignupInput } from "./auth.schemas.ts";
+import { linkTo, passwordChangedMessage, resetPasswordMessage, verifyEmailMessage } from "./emails.ts";
 import type { GoogleIdentity } from "./google.ts";
-import { type DeviceInfo, issueRefreshToken, revokeAllSessions, signAccessToken } from "./tokens.ts";
+import { type DeviceInfo, hashToken, issueRefreshToken, revokeAllSessions, signAccessToken } from "./tokens.ts";
 
 /** What the API returns about the logged-in user (signup, login, GET /me). Never the password hash. */
 export function toPublicUser(user: User) {
@@ -17,7 +21,7 @@ export function toPublicUser(user: User) {
     name: user.name,
     phone: user.phone,
     phoneVerified: user.phoneVerifiedAt !== null,
-    /** True once we have proof the user owns the email (today: Google sign-in). */
+    /** True once we have proof the user owns the email (Google sign-in, or a link we emailed). */
     emailVerified: user.emailVerifiedAt !== null,
   };
 }
@@ -43,6 +47,8 @@ export async function signup(input: SignupInput, device: DeviceInfo, signal?: Ab
   const passwordHash = await hashing.run(() => hash(input.password, env.auth.bcryptCost), signal);
   try {
     const user = await prisma.user.create({ data: { email: input.email, passwordHash } });
+    // After the response: a slow or failing email service never holds up or fails a sign-up.
+    runInBackground("verification email", () => sendVerificationEmail(user));
     return await startSession(user, device);
   } catch (error) {
     // Two sign-ups racing for the same email: the unique index decides.
@@ -176,4 +182,115 @@ export async function signInWithGoogle(google: GoogleIdentity, device: DeviceInf
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") return signInWithGoogle(google, device);
     throw error;
   }
+}
+
+// ── Emailed links: verify email, reset password ──────────────────────────────
+
+const LINK_TTL_MS: Record<EmailTokenPurpose, number> = {
+  verify_email: 24 * 60 * 60_000,
+  // Short: whoever holds the link can take over the account.
+  reset_password: 30 * 60_000,
+};
+
+const invalidLink = () => new HttpError(400, "INVALID_LINK", "This link has expired or was already used. Ask for a new one.");
+
+/**
+ * A new one-time token for this user and purpose, replacing any earlier one: only the newest link
+ * works. The link is tied to the address it is sent to.
+ */
+async function issueLinkToken(user: Pick<User, "id" | "email">, purpose: EmailTokenPurpose): Promise<string> {
+  const token = randomBytes(32).toString("base64url");
+  await prisma.$transaction([
+    prisma.emailToken.deleteMany({ where: { userId: user.id, purpose } }),
+    prisma.emailToken.create({
+      data: { userId: user.id, purpose, email: user.email, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + LINK_TTL_MS[purpose]) },
+    }),
+  ]);
+  return token;
+}
+
+/**
+ * The unexpired token row and its user, or INVALID_LINK. Also refused when the account was deleted
+ * or its email is no longer the one the link was sent to.
+ */
+async function findLinkToken(token: string, purpose: EmailTokenPurpose) {
+  const row = await prisma.emailToken.findUnique({ where: { tokenHash: hashToken(token) }, include: { user: true } });
+  if (!row || row.purpose !== purpose || row.expiresAt <= new Date() || row.user.deletedAt || row.user.email !== row.email) {
+    throw invalidLink();
+  }
+  return row;
+}
+
+/** Deletes the token if it is still unexpired. True for exactly one caller, so a link works once. */
+async function consumeLinkToken(tx: Prisma.TransactionClient, id: string): Promise<boolean> {
+  const { count } = await tx.emailToken.deleteMany({ where: { id, expiresAt: { gt: new Date() } } });
+  return count === 1;
+}
+
+/** Emails a link that proves the user owns their address. */
+export async function sendVerificationEmail(user: Pick<User, "id" | "email">) {
+  const token = await issueLinkToken(user, "verify_email");
+  await sendEmail(verifyEmailMessage(user.email, linkTo("/verify-email", token)));
+}
+
+/** POST /me/email/verification: a new link (the old one stops working). */
+export async function resendVerificationEmail(userId: string) {
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) throw new HttpError(401, "UNAUTHENTICATED", "Log in to continue.");
+  if (user.emailVerifiedAt) throw new HttpError(409, "EMAIL_ALREADY_VERIFIED", "Your email is already confirmed.");
+  try {
+    await sendVerificationEmail(user);
+  } catch (error) {
+    console.error("verification email failed:", error);
+    throw new HttpError(503, "EMAIL_UNAVAILABLE", "We couldn't send the email. Try again in a few minutes.");
+  }
+}
+
+/**
+ * POST /auth/email/verify: the link from the verification email. Works without being logged in
+ * (the link may be opened on another device). Answers only with the address, never the profile,
+ * since a forwarded link would otherwise show it to someone else.
+ */
+export async function verifyEmail(token: string) {
+  const row = await findLinkToken(token, "verify_email");
+  await prisma.$transaction(async (tx) => {
+    if (!(await consumeLinkToken(tx, row.id))) throw invalidLink();
+    if (row.user.emailVerifiedAt === null) await tx.user.update({ where: { id: row.userId }, data: { emailVerifiedAt: new Date() } });
+  });
+  return { email: row.email, emailVerified: true };
+}
+
+/**
+ * POST /auth/password/forgot. Always the same 202, at once, whether or not the email has an account:
+ * the lookup and the email happen after the response, so neither the answer nor its timing tells
+ * anyone which emails are registered. Google-only accounts get a link to set a first password.
+ */
+export function requestPasswordReset(email: string) {
+  runInBackground("password reset email", async () => {
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user || user.deletedAt || user.blockedAt) return;
+    const token = await issueLinkToken(user, "reset_password");
+    await sendEmail(resetPasswordMessage(user.email, linkTo("/reset-password", token), user.passwordHash !== null));
+  });
+}
+
+/**
+ * POST /auth/password/reset. Sets the new password, ends every session (whoever knew the old
+ * password is logged out), and marks the email verified: using the link proves the user reads that
+ * inbox. The token is used up only once the new password is hashed, so a busy server (503) or a
+ * dropped request doesn't waste the link.
+ */
+export async function resetPassword(input: ResetPasswordInput, signal?: AbortSignal) {
+  const row = await findLinkToken(input.token, "reset_password");
+  if (row.user.blockedAt) throw invalidLink();
+  const passwordHash = await hashing.run(() => hash(input.password, env.auth.bcryptCost), signal);
+  await prisma.$transaction(async (tx) => {
+    if (!(await consumeLinkToken(tx, row.id))) throw invalidLink();
+    await tx.user.update({
+      where: { id: row.userId },
+      data: { passwordHash, ...(row.user.emailVerifiedAt === null && { emailVerifiedAt: new Date() }) },
+    });
+    await tx.refreshToken.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: new Date() } });
+  });
+  runInBackground("password changed email", () => sendEmail(passwordChangedMessage(row.user.email)));
 }

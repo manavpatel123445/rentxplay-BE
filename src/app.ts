@@ -40,7 +40,7 @@ export function createApp() {
   api.use(meRouter);
   api.use(categoriesRouter);
   api.use(itemsRouter);
-  app.use("/api/v1", api);
+  app.use(env.apiBasePath, api);
 
   app.use(notFound);
   app.use(errorHandler);

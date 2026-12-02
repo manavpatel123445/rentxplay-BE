@@ -48,6 +48,7 @@ Create `/srv/rentxplay-api/.env` (permissions `chmod 600 .env`; never commit it)
 ```bash
 NODE_ENV=production
 PORT=4000
+API_BASE_PATH=/api/v1
 # Nginx is the one proxy in front of the API.
 TRUST_PROXY=1
 CORS_ORIGINS=https://staging.rentxplay.in
@@ -61,6 +62,10 @@ WEB_PROXY_SECRET=<48 random bytes, same value in the website's env>
 GOOGLE_CLIENT_IDS=<staging Web client id>
 GOOGLE_WEB_CLIENT_ID=<same Web client id>
 GOOGLE_CLIENT_SECRET=<its secret>
+# Emails (verify email, reset password): links point at the website.
+WEB_APP_URL=https://staging.rentxplay.in
+RESEND_API_KEY=<Resend API key>
+EMAIL_FROM=GearLoop <no-reply@rentxplay.in>
 # Only to load demo data into staging once:
 SEED_ALLOW_REMOTE=yes
 SEED_PASSWORD=<demo password>

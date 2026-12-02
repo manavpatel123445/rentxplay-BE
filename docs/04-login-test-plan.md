@@ -2,7 +2,7 @@
 
 Every way to get in, stay in and get out, and what has been verified. Run the open items before moving on to the next feature.
 
-**Status key:** ✅ automated (runs in `npm test`, 117 tests) · 🧪 verified by hand or by attack scripts on 2026-12-01/02 · ⬜ still to test by hand (needs a real Google account, a real browser or a second device).
+**Status key:** ✅ automated (runs in `npm test`, 135 tests) · 🧪 verified by hand or by attack scripts on 2026-12-01/02 · ⬜ still to test by hand (needs a real Google account, a real browser or a second device).
 
 Local setup: API `npm run dev` (port 4000, main database), website `npm run dev` in GearLoop-FE (port 3000, must be 3000 for Google), both sharing `WEB_PROXY_SECRET`; Google Web client with origin `http://localhost:3000` and redirect URI `http://localhost:3000/auth/google/callback`; your Google account in **Audience → Test users**.
 
@@ -81,6 +81,24 @@ Local setup: API `npm run dev` (port 4000, main database), website `npm run dev`
 | 6.3 | In-app browsers (Instagram/WhatsApp link) | Google blocks sign-in in embedded web views; email login still works | ⬜ |
 | 6.4 | Incognito / third-party cookies blocked | Google sign-in works (it's a full-page redirect, no third-party cookies) | ⬜ |
 
+## 6b. Email verification and forgotten password
+
+API side ✅ (`src/modules/auth/email-links.test.ts`, 14 tests) and 🧪 against the running API on 2026-12-02. The website pages (`/verify-email`, `/forgot-password`, `/reset-password`) are still to build and test by hand.
+
+| # | Case | Expected | Status |
+| --- | --- | --- | --- |
+| 6b.1 | Sign up with email and password | A "Confirm your email" email arrives (locally: printed in the API console) | ✅ 🧪 |
+| 6b.2 | Open the link | "Email confirmed"; account page shows the email as verified | ✅ (API) 🧪 · ⬜ website |
+| 6b.3 | Open the same link again, or one older than 24 hours | "This link has expired or was already used" | ✅ |
+| 6b.4 | "Resend email" on the account page | New email; the previous link stops working; 4th try in 15 minutes is refused | ✅ · ⬜ website |
+| 6b.5 | Forgot password with an unknown email | Same "check your email" screen, nothing sent | ✅ |
+| 6b.6 | Forgot password, open the link, set a new password | Old password refused, new one works, logged out on every other device, "password changed" email | ✅ 🧪 · ⬜ website |
+| 6b.7 | Weak new password on the reset page | Field error; the link still works afterwards | ✅ |
+| 6b.8 | Use the reset link twice, after 30 minutes, or after asking for a newer one | "This link has expired or was already used" | ✅ |
+| 6b.9 | Google-only account uses "Forgot password" | "Set a password" email; afterwards both Google and the password work | ✅ |
+| 6b.10 | Ask for a reset 6 times in an hour for one email | 6th refused (inbox flooding) | ✅ |
+| 6b.11 | Real inbox (Resend on staging): Gmail, Outlook; not in spam | Arrives within a minute, link opens the staging site | ⬜ |
+
 ## 7. Before launch (production only)
 
 | # | Item | Status |
@@ -89,9 +107,8 @@ Local setup: API `npm run dev` (port 4000, main database), website `npm run dev`
 | 7.2 | Google brand verification done (privacy policy, terms, home page, domain in Search Console); app **In production** | ⬜ |
 | 7.3 | Old client secret (…IAPI) disabled; production `GOOGLE_CLIENT_SECRET`, `WEB_PROXY_SECRET`, `JWT_ACCESS_SECRET`, `TRUST_PROXY`, `REDIS_URL`, `UV_THREADPOOL_SIZE` set | ⬜ |
 | 7.4 | Repeat 2.8 (login rush) on staging with the real server size | ⬜ |
+| 7.5 | Sending domain verified in Resend (SPF, DKIM, DMARC records in Cloudflare DNS); `RESEND_API_KEY`, `EMAIL_FROM`, `WEB_APP_URL` set | ⬜ |
 
 ## Not built yet (known gaps)
 
-- **Email verification** for password sign-ups (needs an email service). Until then `emailVerified: false`, and the verified phone is required before booking.
-- **Forgot / reset password**, and "set a password" for Google-only accounts.
 - **Phone OTP** (next in the build order).

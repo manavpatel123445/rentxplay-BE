@@ -1,5 +1,6 @@
 import { createApp } from "./app.ts";
 import { env } from "./config/env.ts";
+import { settleBackground } from "./lib/background.ts";
 import { closeRedis } from "./lib/redis.ts";
 
 const server = createApp().listen(env.port, () => {
@@ -15,11 +16,13 @@ if (env.isProduction && !env.redisUrl) {
 server.headersTimeout = 15_000;
 server.requestTimeout = 30_000;
 
-// Stop taking new requests, let open ones finish, then exit (Docker, Render, Ctrl+C).
+// Stop taking new requests, let open ones and emails being sent finish, then exit (PM2, Ctrl+C).
 function shutdown(signal: NodeJS.Signals) {
   console.log(`${signal} received, shutting down`);
   server.close(() => {
-    void closeRedis().finally(() => process.exit(0));
+    void settleBackground()
+      .then(closeRedis)
+      .finally(() => process.exit(0));
   });
   setTimeout(() => process.exit(1), 10_000).unref();
 }
