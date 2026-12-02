@@ -57,6 +57,28 @@ Tested 2026-12-01: 2,000 different accounts, each from its own IP, all send `POS
 
 Cloud vCPUs are often slower than an M1 core; measure on the real instance type. Set `UV_THREADPOOL_SIZE` to the number of cores on every server (`env.ts` reads it). The apps must handle `503 SERVER_BUSY` by waiting `Retry-After` seconds (plus a little random jitter) and retrying.
 
+## 1,000 people signing in with Google at the same moment
+
+Tested 2026-12-02: one API process on the M1, temporary test database, each person from their own IP. Google's side was simulated (a test signing key the server trusts, and a fake token endpoint with 250 ms latency); everything on our side was real: token verification, account creation, sessions, rate limits, database writes.
+
+| Scenario | Result | Time for all 1,000 | Per person (median / p99) | Browsing meanwhile (worst) |
+| --- | --- | --- | --- | --- |
+| 1,000 **new** people (accounts created) | 1,000 × 201 | 4.3 s (232/s) | 1.3 s / 4.3 s | 0.49 s |
+| The same 1,000 **returning** | 1,000 × 200 | 0.8 s (1,324/s) | 0.55 s / 0.75 s | 0.35 s |
+| 1,000 via the **website's redirect sign-in** (code exchange with Google) | 1,000 × 200 | 1.0 s (1,038/s) | 0.85 s / 0.92 s | 0.18 s |
+
+1,000 accounts were created with no duplicates or errors; database connections peaked at 11; memory rose by about 140 MB.
+
+**What this means.** Google sign-in is **50–60 times cheaper than password log-in** (no bcrypt: 1,000+/s vs ~22/s), so a Google rush is limited by the **database**, not the CPU: each first sign-in does about 7 queries (look-ups, insert, session, session clean-up) through a pool of 10 connections.
+
+**Things the simulation can't show, and what to do:**
+
+- **Google's Testing mode allows only the test users you list (up to 100).** A real 1,000-person test or launch needs the OAuth app **In production** (brand verification done).
+- **Many people behind one IP** (a college Wi-Fi, an office): the per-IP baseline is 600 requests per minute, so a crowd on one network can hit `429`. For a planned event, raise the baseline or rely on the per-user limits.
+- **Google's key download:** the first sign-in after a start fetches Google's signing keys; they're cached afterwards. If Google can't be reached, sign-in answers `503` and email login still works.
+- **Database:** make the pool size configurable and size it with the Supabase pooler (see the plan below); session clean-up on every sign-in could run less often if first sign-ins become the bottleneck.
+- Real Google sign-ins can't be automated at this scale (Google blocks bots, and it would break its terms): use this simulated test for capacity, plus a short manual test with a few real accounts.
+
 ## Horizontal and vertical scaling
 
 - **Vertical scaling** = a bigger machine (more CPU and memory) for the same process. One Node.js process runs JavaScript on **one core**, so a bigger machine alone helps little; it pays off only when it runs several API processes (Node cluster / PM2) or work that leaves the main thread (native bcrypt on the thread pool, the database).

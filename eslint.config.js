@@ -3,7 +3,7 @@ import js from "@eslint/js";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: ["dist/**", "src/generated/**", "node_modules/**"] },
+  { ignores: ["dist/**", "src/generated/**", "node_modules/**", "ecosystem.config.cjs"] },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   {
