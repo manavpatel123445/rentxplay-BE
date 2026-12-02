@@ -104,6 +104,27 @@ function readBasePath(): string {
   return path;
 }
 
+/**
+ * SMTP_HOST set: send through that server. SMTP_USER and SMTP_PASS go together (both or neither:
+ * a local catcher like Mailpit needs no login). Gmail: smtp.gmail.com, your address, an App Password.
+ */
+function readSmtp(): { host: string; user?: string; pass?: string } | undefined {
+  const host = process.env.SMTP_HOST?.trim();
+  if (!host) return undefined;
+  const user = process.env.SMTP_USER?.trim() || undefined;
+  const pass = process.env.SMTP_PASS || undefined;
+  if (!user !== !pass) throw new Error("Set both SMTP_USER and SMTP_PASS, or neither.");
+  return { host, user, pass };
+}
+
+const smtp = readSmtp();
+
+function readResendKey(): string | undefined {
+  const key = process.env.RESEND_API_KEY || undefined;
+  if (isProduction && !smtp && !key) throw new Error("Emails need RESEND_API_KEY or SMTP_HOST (see .env.example).");
+  return key;
+}
+
 export const env = {
   nodeEnv,
   isProduction,
@@ -167,13 +188,22 @@ export const env = {
   email: {
     /** The website, for the links in emails (/verify-email, /reset-password). https in production. */
     webAppUrl: readOrigins("WEB_APP_URL", "http://localhost:3000")[0] ?? "http://localhost:3000",
+    /** SMTP server (Gmail, Mailjet, SMTP2GO, Mailpit…). Used instead of Resend when SMTP_HOST is set. */
+    smtp: smtp
+      ? { ...smtp, port: readInt("SMTP_PORT", process.env.SMTP_PORT, 465, 1, 65_535) }
+      : undefined,
     /**
-     * Resend (resend.com) API key. Required in production, where forgotten-password links must really
-     * go out. Unset locally: emails are printed to the console instead.
+     * Resend (resend.com) API key. Production needs Resend or SMTP, so forgotten-password links really
+     * go out. Neither set locally: emails are printed to the console instead.
      */
-    resendApiKey: isProduction ? required("RESEND_API_KEY") : process.env.RESEND_API_KEY || undefined,
-    /** Sender, on a domain verified in Resend. resend.dev only delivers to the Resend account's own address. */
-    from: isProduction ? required("EMAIL_FROM") : process.env.EMAIL_FROM || "GearLoop <onboarding@resend.dev>",
+    resendApiKey: readResendKey(),
+    /**
+     * Sender. With Resend: an address on a domain verified there (resend.dev only delivers to the
+     * Resend account's own address). With Gmail: the Gmail address itself (Gmail rewrites any other).
+     */
+    from: isProduction
+      ? required("EMAIL_FROM")
+      : process.env.EMAIL_FROM || (smtp?.user?.includes("@") ? `GearLoop <${smtp.user}>` : "GearLoop <onboarding@resend.dev>"),
   },
   /** Comma-separated list of web origins allowed to call the API. */
   corsOrigins: readOrigins("CORS_ORIGINS", "http://localhost:3000"),

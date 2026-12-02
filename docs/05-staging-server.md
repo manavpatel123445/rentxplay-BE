@@ -65,6 +65,10 @@ GOOGLE_CLIENT_SECRET=<its secret>
 # Emails (verify email, reset password): links point at the website.
 WEB_APP_URL=https://staging.rentxplay.in
 RESEND_API_KEY=<Resend API key>
+# Or, before you have a domain, Gmail (App Password) instead of RESEND_API_KEY:
+# SMTP_HOST=smtp.gmail.com
+# SMTP_USER=<gmail address>
+# SMTP_PASS=<app password>
 EMAIL_FROM=GearLoop <no-reply@rentxplay.in>
 # Only to load demo data into staging once:
 SEED_ALLOW_REMOTE=yes
