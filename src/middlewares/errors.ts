@@ -36,6 +36,7 @@ function safeForLogs(err: unknown): unknown {
 export const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, _next) => {
   if (err instanceof HttpError) {
     const body: ApiError = { error: { code: err.code, message: err.message, ...(err.fields && { fields: err.fields }) } };
+    if (err.headers) res.set(err.headers);
     res.status(err.status).json(body);
     return;
   }

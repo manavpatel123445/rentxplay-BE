@@ -1,9 +1,17 @@
 import type { Request, RequestHandler } from "express";
 import { clientKey } from "../lib/client-ip.ts";
 import { HttpError } from "../lib/http-error.ts";
+import { type LimitStore, MemoryStore, RedisStore } from "../lib/limit-store.ts";
+import { logRedisError, redis } from "../lib/redis.ts";
+import { clientIpOf } from "./web-proxy.ts";
 
-type Bucket = { count: number; resetAt: number };
-const buckets = new Map<string, Bucket>();
+const memoryStore = new MemoryStore();
+const sharedRedis = redis();
+/**
+ * Redis when REDIS_URL is set: every API instance shares one count, and deploys don't reset
+ * lockouts. Otherwise memory, which is fine for a single instance.
+ */
+const defaultStore: LimitStore = sharedRedis ? new RedisStore(sharedRedis) : memoryStore;
 
 export type RateLimitOptions = {
   /** Unique per limiter; part of the bucket key. */
@@ -13,50 +21,51 @@ export type RateLimitOptions = {
   /** What to count by (IP, email, user id). `null` skips the limit for this request. */
   key: (req: Request) => string | null;
   /**
-   * "all" (default) counts every request. "failures" counts only responses with status 400+, so
+   * "all" (default) counts every request. "failures" counts only 4xx responses (not 429), so
    * people who log in correctly are never limited, even many behind one shared mobile IP.
    */
   count?: "all" | "failures";
+  /** Tests only: defaults to Redis when configured, else memory. */
+  store?: LimitStore;
 };
 
-function bucketFor(id: string, windowMs: number, now: number): Bucket {
-  let bucket = buckets.get(id);
-  if (!bucket || bucket.resetAt <= now) {
-    bucket = { count: 0, resetAt: now + windowMs };
-    buckets.set(id, bucket);
-  }
-  return bucket;
-}
-
 /**
- * Fixed-window rate limit kept in memory. Fine for one API instance; move to Redis
- * (planned in the HLD) before running several instances, or each keeps its own count.
- * Over the limit: 429 RATE_LIMITED with a Retry-After header (seconds).
+ * Fixed-window rate limit. Over the limit: 429 RATE_LIMITED with a Retry-After header (seconds).
+ * If the store is unreachable (Redis down) the request goes through and the error is logged:
+ * an outage of the counter store shouldn't take the whole API down with it.
  */
 export function rateLimit(options: RateLimitOptions): RequestHandler {
   const countFailuresOnly = options.count === "failures";
-  return (req, res, next) => {
+  const store = options.store ?? defaultStore;
+  return async (req, res, next) => {
     const key = options.key(req);
     if (key === null) {
       next();
       return;
     }
-    const now = Date.now();
-    const bucket = bucketFor(`${options.name}:${key}`, options.windowMs, now);
+    const id = `${options.name}:${key}`;
 
     // Every request takes a slot before the handler runs, so a burst of parallel requests can't
     // all slip past the check while the first ones are still running (a brute-force bypass).
-    bucket.count += 1;
+    let reserved: { count: number; resetAt: number };
+    try {
+      reserved = await store.reserve(id, options.windowMs);
+    } catch (error) {
+      logRedisError(error);
+      next();
+      return;
+    }
     if (countFailuresOnly) {
-      // Successes, and requests this limiter refused, hand their slot back afterwards.
+      // Only client failures (4xx) keep their slot. Successes, server errors (a database outage is
+      // not the client's fault) and requests refused with 429 hand it back afterwards.
       res.on("finish", () => {
-        const refund = res.statusCode < 400 || res.statusCode === 429;
-        if (refund && bucket.count > 0) bucket.count -= 1;
+        const failed = res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 429;
+        if (!failed) store.release(id).catch(logRedisError);
       });
     }
 
-    if (bucket.count > options.limit) {
-      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    if (reserved.count > options.limit) {
+      const retryAfter = Math.max(1, Math.ceil((reserved.resetAt - Date.now()) / 1000));
       res.setHeader("Retry-After", String(retryAfter));
       next(new HttpError(429, "RATE_LIMITED", `Too many requests. Try again in ${waitText(retryAfter)}.`));
       return;
@@ -73,8 +82,8 @@ function waitText(seconds: number): string {
 
 const MINUTE = 60_000;
 
-/** The client's address as a rate-limit key (IPv6 grouped by /64). Needs `trust proxy` set right. */
-export const ipKey = (req: Request) => clientKey(req.ip);
+/** The client's address as a rate-limit key (IPv6 grouped by /56). Needs `trust proxy` set right. */
+export const ipKey = (req: Request) => clientKey(clientIpOf(req));
 
 /** The logged-in user when there is one, else the client's address. */
 const callerKey = (req: Request) => (req.auth ? `user:${req.auth.userId}` : `ip:${ipKey(req)}`);
@@ -95,19 +104,7 @@ export const userLimit = rateLimit({ name: "api:user", limit: 100, windowMs: MIN
 export const searchLimit = rateLimit({ name: "items:search", limit: 120, windowMs: MINUTE, key: callerKey });
 export const quoteLimit = rateLimit({ name: "items:quote", limit: 60, windowMs: MINUTE, key: callerKey });
 
-/**
- * Only invalid refresh tokens count: real ones can't be guessed, and counting every refresh
- * would log out people who share an IP. Stops floods of junk tokens.
- */
-export const refreshLimit = rateLimit({ name: "auth:refresh", limit: 30, windowMs: 15 * MINUTE, key: ipKey, count: "failures" });
-
-/** Tests only. */
+/** Tests only: clears the in-memory counters. */
 export function resetRateLimits() {
-  buckets.clear();
+  memoryStore.clear();
 }
-
-// Expired buckets are dropped every 10 minutes so the map can't grow forever.
-setInterval(() => {
-  const now = Date.now();
-  for (const [id, bucket] of buckets) if (bucket.resetAt <= now) buckets.delete(id);
-}, 10 * MINUTE).unref();

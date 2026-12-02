@@ -21,5 +21,6 @@ const emailField = z.object({ email: z.string() });
 /** The lower-cased email in a JSON body, or "" (used to key rate limits before validation). */
 export function bodyEmail(req: Request): string {
   const parsed = emailField.safeParse(req.body);
-  return parsed.success ? parsed.data.email.trim().toLowerCase() : "";
+  // Same normalisation as the email schema, so rate-limit keys match the account.
+  return parsed.success ? parsed.data.email.trim().normalize("NFKC").toLowerCase() : "";
 }

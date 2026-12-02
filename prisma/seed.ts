@@ -3,7 +3,7 @@
  * Safe to run again: everything is upserted by slug or email.
  * All names are fictional. Passwords come from SEED_PASSWORD, never from code.
  */
-import bcrypt from "bcryptjs";
+import { hash } from "@node-rs/bcrypt";
 import type { UserRole } from "../src/generated/prisma/enums.ts";
 import { prisma } from "../src/lib/db.ts";
 
@@ -129,7 +129,7 @@ const items: SeedItem[] = [
 
 async function main() {
   refuseUnsafeTarget();
-  const passwordHash = await bcrypt.hash(seedPassword(), 12);
+  const passwordHash = await hash(seedPassword(), 12);
 
   for (const [g, group] of groups.entries()) {
     const saved = await prisma.categoryGroup.upsert({

@@ -45,6 +45,7 @@ Errors always use one shape (implemented in `src/middlewares/errors.ts`). Codes 
 | 422 | `OUTSIDE_DELIVERY_RADIUS`, `BELOW_MIN_DAYS` | Valid input that breaks a business rule |
 | 429 | `RATE_LIMITED` | Too many requests |
 | 500 | `INTERNAL_ERROR` | Bug; details only in logs |
+| 503 | `SERVER_BUSY` | Too many sign-ins / log-ins queued right now (more than ~10 s of password hashing). Comes with `Retry-After`; wait that long (plus a little jitter) and retry |
 
 Validation messages reuse the frontend's wording (`src/lib/auth/validate.ts` in the web repo), so a form can show them as they come.
 
@@ -59,7 +60,7 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 | POST | `/auth/refresh` | refresh token | Rotate the refresh token; new access token | Built |
 | POST | `/auth/logout` | refresh token | Revoke the refresh token, clear the cookie | Built |
 | POST | `/auth/password/forgot` · `/auth/password/reset` | — | Emailed reset link | Later |
-| POST | `/auth/google` | — | **P2** (FR-03) Sign in with a Google ID token | Later |
+| POST | `/auth/google` | — | (FR-03) Sign in or sign up with a Google ID token → `201` new account, `200` existing; same body and cookie as log-in | Built |
 
 **Validation** (Zod; the same rules and messages as the web app's `src/lib/auth/validate.ts`):
 
@@ -83,17 +84,62 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 }
 ```
 
-`409 EMAIL_TAKEN` → `fields.email`: "An account with this email already exists. Log in instead." (case-insensitive: `citext` column).
+`409 EMAIL_TAKEN` → `fields.email`: "An account with this email already exists. Log in instead." (case-insensitive: `citext` column). **Known trade-off:** this tells anyone whether an email has an account (limited to 5 checks per 15 minutes per IP). It goes away with email verification: sign-up will then answer the same way for new and existing emails and send the existing owner a "you already have an account" email.
 
 `POST /auth/login` `{ "email", "password" }` → `200`, same body and cookie as sign-up. A wrong password and an unknown email both get the identical `401 INVALID_CREDENTIALS` with `fields.password`: "That email and password don't match.", and take the same time (bcrypt runs against a dummy hash), so the response never reveals which emails have accounts.
 
+**No duplicate accounts.** Every email is trimmed, Unicode-normalised (NFKC, so fullwidth "ｔｅｓｔ" equals "test") and lower-cased before use, and `users.email` is a case-insensitive unique column, so one address written differently is always one account; simultaneous sign-ups with one email create exactly one. Gmail dots and `+tags` are different addresses on purpose (other providers treat them differently); one person, one renter is enforced later by the unique verified phone needed before booking.
+
+**Google sign-in** (`POST /auth/google` `{ "idToken": "…", "client"?: "mobile" }`). The web or app signs the user in with Google and sends the ID token; the API never trusts an email typed by the client. A token is accepted only if:
+
+- it is signed by Google (RS256, checked against Google's published keys, fetched and cached by `jose`), issued by `accounts.google.com`, for one of our OAuth client ids (`GOOGLE_CLIENT_IDS`: web, Android, iOS), and not expired → otherwise `401 INVALID_GOOGLE_TOKEN`;
+- Google says `email_verified: true` → otherwise `403 EMAIL_NOT_VERIFIED`. This is what stops "fake" or someone else's addresses: Google has confirmed the person controls that inbox.
+
+Accounts are linked by Google's stable user id (`users.google_sub`), not by email:
+
+| Situation | Result |
+| --- | --- |
+| Google id already linked | Signed in |
+| No account with this email | New account: no password, `emailVerified: true`, name from Google |
+| A password account with this email exists, and Google is authoritative for the address (it is `@gmail.com`, or the token has `hd`, a Google Workspace domain) | Linked and marked verified. Because nobody had proven that account's email, its password is removed and every session on it ends: whoever pre-registered the address can't keep a way in ("pre-account hijacking"). From then on it signs in with Google (password reset will be able to add a password back) |
+| A password account with this email exists, and Google is **not** authoritative (any other address) | `409 LINK_REQUIRES_PASSWORD`: not linked, nothing changes. Google warns `email_verified` "may be true even if ownership changed" for such addresses (an expired domain bought by someone else, a recycled mailbox), so the person logs in with the password and connects Google with `POST /me/google` |
+| Email already linked to a different Google id | `409 GOOGLE_ACCOUNT_MISMATCH` |
+| Blocked / deleted | `403 ACCOUNT_BLOCKED` / `401` |
+
+**The website's redirect sign-in** (its own "Continue with Google" button, no Google script, so no personalized "Continue as …" button): the authorization-code flow with PKCE, which Google calls its most secure method.
+
+1. The website creates `state`, `nonce` and a PKCE `code_verifier` (kept in short-lived httpOnly cookies) and redirects to `https://accounts.google.com/o/oauth2/v2/auth` with `client_id`, `redirect_uri`, `response_type=code`, `scope=openid email profile`, `state`, `nonce`, `code_challenge` (S256) and `prompt=select_account`.
+2. Google redirects back to the website's callback with `code` and `state`; the website checks `state`.
+3. The website's server calls `POST /auth/google/code` `{ code, codeVerifier, redirectUri, nonce, client }`. The API swaps the code at `https://oauth2.googleapis.com/token` with the client secret (`GOOGLE_CLIENT_SECRET`, server only) and the verifier, then runs every ID-token check above, including the nonce and the linking rules. Same answers as `POST /auth/google`, plus `401 INVALID_GOOGLE_CODE` (used, expired or mismatched code: start again) and `503 GOOGLE_SIGNIN_UNAVAILABLE` (no secret configured, or Google rejected our client). `POST /me/google/code` does the same to connect Google to the logged-in account.
+
+The redirect URI (`http://localhost:3000/auth/google/callback` locally) must be listed under **Authorized redirect URIs** of the Web client in Google Cloud. The mobile apps keep using `POST /auth/google` with an ID token.
+
+**Connect Google while logged in:** `POST /me/google` (Bearer) `{ "idToken", "nonce" }` → the updated profile. The Google account's email must be the account's email (`409 GOOGLE_EMAIL_MISMATCH`); it can't already belong to another user (`409 GOOGLE_ACCOUNT_IN_USE`) or replace a different connected Google account (`409 GOOGLE_ACCOUNT_IN_USE` / `GOOGLE_ALREADY_CONNECTED`). The password stays; the email counts as verified only when Google is authoritative for it.
+
+Not configured (`GOOGLE_CLIENT_IDS` empty) → `503 GOOGLE_SIGNIN_UNAVAILABLE`. The response adds `passwordRemoved: true` when an existing account was just linked and its unverified password removed, so the client can say "Your account now signs in with Google".
+
+**Nonce.** `{ "idToken", "nonce" }`: the client creates a fresh random nonce (16–128 characters) for each sign-in, passes it to Google Sign-In, and sends it here; the token's `nonce` claim must match, so a token taken from one sign-in can't be replayed in another (`401 INVALID_GOOGLE_TOKEN`). Required for requests from the website server, optional for the mobile apps. Bad tokens: 20 per 15 minutes per IP. `GET /me` and every session body include `emailVerified`.
+
+**Password sign-ups still don't prove the email exists** (no email is sent yet). Email verification (a link sent on sign-up, `email_verified_at` set when clicked) needs an email service and is planned; until then, `emailVerified: false` tells the app to nudge the user, and the verified phone is required before booking.
+
+**The website calls the API from its server** (Next.js Server Actions / route handlers, a "backend for frontend"). It sends `"client": "mobile"` so tokens come back in the body, keeps them in its own httpOnly cookies, and never exposes them to browser JavaScript. Because every such request comes from the website server's address, it also sends:
+
+| Header | Value |
+| --- | --- |
+| `X-Web-Proxy-Key` | `WEB_PROXY_SECRET`, shared by the API and the website server (32+ random characters) |
+| `X-Client-IP` | The visitor's IP as the website server saw it |
+
+The API believes `X-Client-IP` only when the key matches (constant-time comparison); otherwise the header is ignored, so nobody can use it to dodge rate limits. With it, rate limits and session records use each visitor's own IP. Requests with the key must send a Google `nonce`.
+
 **Tokens**
 
-- **Access token:** HS256 JWT, 15 minutes, in the response body. Clients keep it in memory only; its `exp` claim says when to refresh. `401 TOKEN_EXPIRED` means refresh now.
-- **Refresh token:** 32 random bytes, 30 days, stored only as a SHA-256 hash. Web: httpOnly, Secure, SameSite=Lax cookie `rx_refresh`, path `/api/v1/auth` (the auth routes under the API prefix), never readable by JavaScript. Mobile (Flutter): send `"client": "mobile"` on sign-up/login to get `refreshToken` in the body, and send it back as `{ "refreshToken" }`.
-- **Rotation:** each refresh revokes the old token and links it to the new one (`replaced_by`). If a revoked token is used again it was probably stolen, so every active token of that user is revoked and they log in again (`401 INVALID_REFRESH_TOKEN`). Exception: within 30 seconds of its rotation, while the newer token is still active (no logout), a replaced token gets its own new token. Two tabs or a retried request refreshing at once then don't log the user out everywhere; the cost is that a stolen token replayed within those 30 seconds also works.
+- **Access token:** HS256 JWT, 15 minutes, in the response body. Clients keep it in memory only; its `exp` claim says when to refresh. `401 TOKEN_EXPIRED` means refresh now. It carries `sid`, the refresh-token session it belongs to, and every request checks that session: logging out, a refresh (which replaces the session), theft detection or the 10-device cap end the access token at once instead of 15 minutes later. A tab holding an access token from a session another tab just refreshed gets `TOKEN_EXPIRED` and refreshes.
+- **Refresh token:** 32 random bytes, 30 days, stored only as a SHA-256 hash. At most 10 active per account (one per signed-in device); signing in on an 11th ends the oldest. Rows are deleted 30 days after they expire. Web: httpOnly, Secure, SameSite=Lax cookie `rx_refresh`, path `/api/v1/auth` (the auth routes under the API prefix), never readable by JavaScript. Mobile (Flutter): send `"client": "mobile"` on sign-up/login to get `refreshToken` in the body, and send it back as `{ "refreshToken" }`.
+- **Rotation:** each refresh revokes the old token and links it to the new one (`replaced_by`). If a revoked token is used again it was probably stolen, so every active token of that user is revoked and they log in again (`401 INVALID_REFRESH_TOKEN`). Exception: within 30 seconds of its rotation, while the newer token is still active (no logout), a replaced token gets its own new token, once (recorded in `grace_used_at`); a second reuse ends every session. Reuse is checked before expiry, so even an expired stolen token ends every session. Two tabs or a retried request refreshing at once then don't log the user out everywhere; the cost is that a stolen token replayed within those 30 seconds also works.
 
 **Rate limits:** see [Rate limits](#rate-limits). Log-in counts only failed attempts.
+
+Passwords are hashed with native bcrypt (`@node-rs/bcrypt`, cost 12) on libuv's thread pool, so logins never block other requests; hashes made by the earlier `bcryptjs` still verify. An account without a password (Google-only) can never be opened by password log-in: only a real stored hash can match, and the stand-in hash used to keep timings equal is made from random bytes at start-up. Request bodies are limited to 100 KB. Emails are at most 254 characters. Every request with an access token re-reads the account, so blocking, deleting or changing the role of a user takes effect at once. In production `JWT_ACCESS_SECRET` must be at least 32 characters with at least 16 different ones, so placeholder values are refused.
 
 **Never logged:** passwords, password hashes, access or refresh tokens. Request bodies are not logged.
 
@@ -123,7 +169,7 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 
 ### Browsing
 
-All four are **built**. `:idOrSlug` takes the item's UUID or its slug; items that aren't `live` (or whose owner is blocked) answer `404 NOT_FOUND`. Search uses a case-insensitive word match for now (full-text index in P2), `sort=distance` and `near` are P2, and `distanceKm` is `null` until then. Availability defaults to the next 90 days (at most 366) and returns `{ from, to, unavailable: [{ from, to }] }` with inclusive ranges; a booking's return day is free. A quote with `addressId` needs a logged-in caller who owns the address. The radius is measured from the item's ~1 km grid square (lat/lng rounded to 0.01°), not its exact point, so repeated quotes can't pin down where the owner lives; the check is accurate to about 0.8 km. Search words match literally (`%` and `_` are not wildcards); dates must fall in 2000–2099.
+All four are **built**. `:idOrSlug` takes the item's UUID or its slug; items that aren't `live` (or whose owner is blocked) answer `404 NOT_FOUND`. Search uses a case-insensitive word match for now (full-text index in P2), `sort=distance` and `near` are P2, and `distanceKm` is `null` until then. Availability defaults to the next 90 days (at most 366) and returns `{ from, to, unavailable: [{ from, to }] }` with inclusive ranges; a booking's return day is free. Public item routes ignore an expired or invalid access token (the caller is treated as anonymous). A quote with `addressId` needs a logged-in caller who owns the address. The radius is measured from the item's ~1 km grid square (lat/lng rounded to 0.01°), not its exact point, so repeated quotes can't pin down where the owner lives; the check is accurate to about 0.8 km. Search words match literally (`%` and `_` are not wildcards); dates must fall in 2000–2099.
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -315,20 +361,20 @@ Jobs carry the booking's status at the time they were scheduled and do nothing i
 
 ## Rate limits
 
-Fixed windows kept in memory (`src/middlewares/rate-limit.ts`); they move to Redis before running more than one API instance, or each instance keeps its own count. "IP" means the client address with IPv6 grouped by its /64 network (one customer's block), so rotating addresses inside it doesn't reset a limit.
+Fixed windows (`src/middlewares/rate-limit.ts`). With `REDIS_URL` set, counters live in Redis (`src/lib/limit-store.ts`): every API instance shares one count, deploys don't reset lockouts, and each check or refund is one atomic Lua script. Without it they live in memory, which is fine for a single instance only; production logs a warning. If Redis is unreachable, requests go through and the error is logged, so a Redis outage can't take the API down. "IP" means the client address with IPv6 grouped by its /56 network (a typical customer allocation), so rotating addresses inside it doesn't reset a limit.
 
 | Scope | Limit | Counted by |
 | --- | --- | --- |
 | Every `/api/v1` route | 600 per minute | IP (high, because many people share one mobile-carrier IP; it only stops floods) |
 | Routes that read an access token (`requireAuth`, `optionalAuth`) | 100 per minute | User |
 | `POST /auth/signup` | 5 per 15 minutes, every attempt | IP, and separately email |
-| `POST /auth/login` | Failed attempts only: 20 per 15 minutes per IP, 5 per email | IP, email |
-| `POST /auth/refresh` | Invalid tokens only: 30 per 15 minutes | IP |
+| `POST /auth/login` | Failed attempts (4xx) only: 5 per email from one IP, 30 per email from all IPs, 50 per IP | IP + email, email, IP |
+| `POST /auth/refresh` | Invalid tokens only: 30 per 15 minutes; calls with no token aren't counted | IP |
 | `GET /items` (search) | 120 per minute | User when logged in, else IP |
 | `POST /items/:id/quote` | 60 per minute | User when logged in, else IP |
 | `/health`, `/health/ready` | None, for load balancers | |
 
-"Failed attempts only" still holds a slot while each attempt runs and hands it back on success, so a burst of parallel guesses can't slip past. Side effect: more parallel attempts than the limit from one IP in the same instant get `429` until the others finish.
+"Failed attempts only" counts 4xx answers; server errors (5xx) are handed back so a database outage locks nobody out. It still holds a slot while each attempt runs and hands it back on success, so a burst of parallel guesses can't slip past. Side effect: more parallel attempts than the limit from one IP in the same instant get `429` until the others finish.
 
 Planned with their features: OTP send and verify (5 per 15 minutes per phone and per user), password reset, uploads, bookings and payments.
 

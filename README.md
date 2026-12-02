@@ -42,7 +42,7 @@ Browse the data with `npm run db:studio` (http://localhost:5555).
 
 ## Production settings
 
-The API refuses to start with unsafe settings. `NODE_ENV` must be `development`, `test` or `production`. In production it also needs `TRUST_PROXY` (proxies in front: 1 on Render, 2 with Cloudflare), `CORS_ORIGINS` and `MEDIA_BASE_URL` with https addresses only, and `BCRYPT_COST` of 12 or more. See `.env.example`.
+The API refuses to start with unsafe settings. `NODE_ENV` must be `development`, `test` or `production`. In production it also needs `TRUST_PROXY` (proxies in front: 1 on Render, 2 with Cloudflare), `CORS_ORIGINS` and `MEDIA_BASE_URL` with https addresses only, and `BCRYPT_COST` of 12 or more. Set `REDIS_URL` once more than one API instance runs, so rate limits are shared (without it each instance counts on its own). See `.env.example`.
 
 ## Type safety
 
@@ -61,8 +61,11 @@ The API refuses to start with unsafe settings. `NODE_ENV` must be `development`,
 | GET | `/api/v1` | API name and version |
 | POST | `/api/v1/auth/signup` | `{ email, password }` → `201 { user, accessToken }` + refresh cookie. Name and phone come later |
 | POST | `/api/v1/auth/login` | `{ email, password }` → `200`, same shape. Sign-up and log-in: 5 tries per 15 minutes per IP and per email |
+| POST | `/api/v1/auth/google` | `{ idToken }` from Google Sign-In → `201` new / `200` existing, same body as log-in. Only Google-verified emails; needs `GOOGLE_CLIENT_IDS` |
 | POST | `/api/v1/auth/refresh` | Rotates the refresh token (cookie, or `{ refreshToken }` for mobile) → new access token |
 | POST | `/api/v1/auth/logout` | Revokes the refresh token, clears the cookie → `204` |
+| POST | `/api/v1/auth/google/code` | `{ code, codeVerifier, redirectUri, nonce }` from the website's own Google button (redirect sign-in with PKCE); same answers as `/auth/google`. Needs `GOOGLE_CLIENT_SECRET` |
+| POST | `/api/v1/me/google` | `{ idToken, nonce }`: connect Google to the logged-in account (same email). Needed when Google sign-in answers `409 LINK_REQUIRES_PASSWORD` |
 | GET | `/api/v1/me` | `{ id, email, name, phone, phoneVerified }` (name and phone may be null). Needs `Authorization: Bearer <accessToken>`; blocked accounts get `403`, deleted ones `401` |
 | GET | `/api/v1/categories` | Active category groups with their categories and spec fields |
 | GET | `/api/v1/items` | Search: `q`, `group`, `category`, `area`, `from` + `to`, `delivery`, `maxPricePaise`, `sort`, `limit`, `cursor` → `{ data, nextCursor }` |
@@ -90,9 +93,20 @@ src/
   types/             Express request typing
 ```
 
+## Postman
+
+Import `postman/RentXPlay-API.postman_collection.json` and `postman/RentXPlay-local.postman_environment.json`, pick the **RentXPlay local** environment and run the whole collection in order (51 requests, 172 checks: every endpoint, the error codes, refresh-token theft detection, the brute-force limit and other security checks). From the terminal:
+
+```bash
+npx newman run postman/RentXPlay-API.postman_collection.json -e postman/RentXPlay-local.postman_environment.json
+```
+
+It creates throwaway `postman-…@rentxplay.test` accounts. Re-running within 15 minutes can hit the sign-up limit unless the API runs with `TRUST_PROXY=1` locally.
+
 ## Design docs
 
 - [Data model](docs/01-data-model.md): tables, enums, constraints (no double booking), indexes, booking lifecycle
 - [API design](docs/02-api-design.md): conventions, every endpoint by module, payments and webhooks, real-time events, background jobs, build order
+- [Load test and scaling](docs/03-load-and-scaling.md): measured capacity per endpoint, the login bottleneck, and the scaling plan
 
 Planned next: owner listings (create, edit, photos, blocked dates), then bookings and payments under `/api/v1`.

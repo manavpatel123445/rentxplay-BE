@@ -2,7 +2,7 @@
  * Catalogue and item browsing tests (Jest + Supertest) against the local database. Each run creates
  * its own category, users, items and bookings with random slugs, filters to them, and deletes them.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "@jest/globals";
+import { afterAll, beforeAll, beforeEach, describe, expect, jest, test } from "@jest/globals";
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { z } from "zod";
@@ -11,11 +11,19 @@ import type { BookingStatus } from "../../generated/prisma/enums.ts";
 import { addDays, todayInKolkata, toDbDate } from "../../lib/dates.ts";
 import { prisma } from "../../lib/db.ts";
 import { resetRateLimits } from "../../middlewares/rate-limit.ts";
-import { signAccessToken } from "../auth/tokens.ts";
+import { issueRefreshToken, signAccessToken } from "../auth/tokens.ts";
 
 const app = createApp();
 const run = randomUUID().slice(0, 8);
+
+// Pin "now" to 12:00 India time today (only Date; timers stay real), so `today` here and the API's
+// today can't drift apart if a run crosses midnight in India.
 const today = todayInKolkata();
+jest.useFakeTimers({
+  now: Date.parse(`${today}T06:30:00Z`),
+  advanceTimers: true,
+  doNotFake: ["hrtime", "nextTick", "performance", "queueMicrotask", "setImmediate", "clearImmediate", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+});
 const day = (n: number) => addDays(today, n);
 
 const SATELLITE = { lat: 23.0258, lng: 72.5244 };
@@ -156,7 +164,7 @@ beforeAll(async () => {
   });
   const [renter, stranger] = await Promise.all([newUser("renter"), newUser("stranger")]);
   ids.renter = renter.id;
-  renterToken = await signAccessToken(renter.id, "user");
+  renterToken = await signAccessToken(renter.id, "user", (await issueRefreshToken(renter.id)).sessionId);
 
   const address = (userId: string, label: string, point: { lat: number; lng: number }) =>
     prisma.address.create({ data: { userId, label, line1: "1 Test Road", area: "Test", pincode: "380015", ...point } });
@@ -235,6 +243,7 @@ afterAll(async () => {
   await prisma.categoryGroup.deleteMany({ where: { slug: groupSlug } });
   await prisma.user.deleteMany({ where: { email: { startsWith: "test-items-", endsWith: `-${run}@rentxplay.test` } } });
   await prisma.$disconnect();
+  jest.useRealTimers();
 });
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

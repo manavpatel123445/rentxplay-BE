@@ -1,0 +1,105 @@
+<!doctype html>
+<!--
+  Local test page for POST /api/v1/auth/google with a REAL Google account, before the website exists.
+  Serve it on http://localhost:5500 (that origin must be in the Web client's Authorized JavaScript
+  origins and in the API's CORS_ORIGINS):
+
+    python3 -m http.server 5500 --directory scripts
+
+  then open http://localhost:5500/google-signin-test.html. Development only; never deploy this file.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>RentXPlay · Google sign-in test</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body { font: 15px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1d1d1f; }
+      label { display: block; margin-top: 0.8rem; font-weight: 600; }
+      input { width: 100%; padding: 0.45rem; font: inherit; box-sizing: border-box; }
+      button { margin: 0.8rem 0.5rem 0 0; padding: 0.45rem 0.9rem; font: inherit; cursor: pointer; }
+      pre { background: #f4f4f6; padding: 0.8rem; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+      .note { color: #6e6e73; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <h1>Google sign-in test</h1>
+    <p class="note">Signs in with Google, then sends the ID token to the local API exactly like the apps will. Nothing leaves this machine except the Google sign-in itself.</p>
+
+    <label for="clientId">Web OAuth client id (same value as the API's GOOGLE_CLIENT_IDS)</label>
+    <input id="clientId" placeholder="1234567890-abc.apps.googleusercontent.com" />
+    <label for="api">API base URL</label>
+    <input id="api" value="http://localhost:4000/api/v1" />
+    <button id="start">Show the Google button</button>
+
+    <div id="googleButton" style="margin-top: 1rem"></div>
+
+    <div id="after" hidden>
+      <h2>1. Token from Google (decoded, not secret parts)</h2>
+      <pre id="claims"></pre>
+      <h2>2. API answer</h2>
+      <pre id="answer"></pre>
+      <button id="again">Send the same token again</button>
+      <button id="wrongNonce">Send with a wrong nonce (expect 401)</button>
+      <button id="me">Call GET /me with the access token</button>
+    </div>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      $("clientId").value = localStorage.getItem("gsiTestClientId") || "";
+      let credential = "";
+      let nonce = "";
+      let accessToken = "";
+
+      const randomNonce = () => {
+        const bytes = crypto.getRandomValues(new Uint8Array(32));
+        return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      };
+      const decode = (jwt) => {
+        const [header, payload] = jwt.split(".").slice(0, 2).map((part) => JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))));
+        return { header, payload };
+      };
+      // Show tokens shortened: enough to see they exist, not enough to reuse from a screenshot.
+      const mask = (body) => JSON.stringify(body, (key, value) => (/token/i.test(key) && typeof value === "string" ? `${value.slice(0, 12)}…(${value.length} chars)` : value), 2);
+
+      async function send(sendNonce) {
+        const res = await fetch(`${$("api").value}/auth/google`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ idToken: credential, nonce: sendNonce, client: "mobile" }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (body.accessToken) accessToken = body.accessToken;
+        $("answer").textContent = `${res.status} ${res.statusText}\n${mask(body)}`;
+      }
+
+      function onGoogleCredential(response) {
+        credential = response.credential;
+        const { header, payload } = decode(credential);
+        $("claims").textContent = JSON.stringify({ alg: header.alg, kid: header.kid, iss: payload.iss, aud: payload.aud, sub: payload.sub, email: payload.email, email_verified: payload.email_verified, name: payload.name, nonce_matches: payload.nonce === nonce, expires: new Date(payload.exp * 1000).toLocaleTimeString() }, null, 2);
+        $("after").hidden = false;
+        send(nonce);
+      }
+
+      $("start").onclick = () => {
+        const clientId = $("clientId").value.trim();
+        if (!clientId) return alert("Paste the Web OAuth client id first.");
+        localStorage.setItem("gsiTestClientId", clientId);
+        nonce = randomNonce();
+        const script = document.createElement("script");
+        script.src = "https://accounts.google.com/gsi/client";
+        script.onload = () => {
+          google.accounts.id.initialize({ client_id: clientId, callback: onGoogleCredential, nonce, ux_mode: "popup", use_fedcm_for_button: true });
+          google.accounts.id.renderButton($("googleButton"), { theme: "outline", size: "large", text: "continue_with" });
+        };
+        document.head.appendChild(script);
+      };
+      $("again").onclick = () => send(nonce);
+      $("wrongNonce").onclick = () => send(randomNonce());
+      $("me").onclick = async () => {
+        const res = await fetch(`${$("api").value}/me`, { headers: { Authorization: `Bearer ${accessToken}` } });
+        $("answer").textContent = `GET /me → ${res.status}\n${mask(await res.json().catch(() => ({})))}`;
+      };
+    </script>
+  </body>
+</html>

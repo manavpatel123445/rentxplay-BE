@@ -22,7 +22,15 @@ ALTER TABLE "reviews" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "disputes" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "messages" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "notifications" ENABLE ROW LEVEL SECURITY;
-ALTER TABLE "_prisma_migrations" ENABLE ROW LEVEL SECURITY;
+-- Prisma's own history table. It doesn't exist in the throwaway "shadow" database that
+-- `prisma migrate dev` replays migrations into, so only touch it where it exists.
+DO $$
+BEGIN
+  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
+    ALTER TABLE "_prisma_migrations" ENABLE ROW LEVEL SECURITY;
+  END IF;
+END
+$$;
 
 -- Belt and braces on Supabase: its public roles get no table privileges at all. These roles
 -- don't exist on a local or CI database, so the block skips them there.

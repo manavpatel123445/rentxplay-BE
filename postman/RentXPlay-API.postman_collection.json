@@ -1,0 +1,2056 @@
+{
+  "info": {
+    "name": "RentXPlay API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Every endpoint built so far (health, auth incl. Google sign-in checks, catalogue, items) with tests for the happy paths, the error codes and the security protections. Run the whole collection in order: later requests use tokens and ids saved by earlier ones. Pick the 'RentXPlay local' environment first.\n\nRe-running within 15 minutes can hit the sign-up and login limits unless the API trusts X-Forwarded-For (TRUST_PROXY=1 locally); each run sends a random client IP for that case."
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Dates in India (the API's 'today'): d0 = today, dN = today + N days.",
+          "const ist = Date.now() + 5.5 * 3600e3;",
+          "const day = (n) => new Date(ist + n * 86400e3).toISOString().slice(0, 10);",
+          "for (const n of [0, 2, 5, 40, 41, 43, 48, 60]) pm.collectionVariables.set(`d${n}`, day(n));",
+          "pm.collectionVariables.set(\"dMinus1\", day(-1));"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "pm.test(\"answered within 2 s\", () => pm.expect(pm.response.responseTime).to.be.below(2000));",
+          "if (pm.response.code !== 204) {",
+          "  pm.test(\"JSON response\", () => pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/json\"));",
+          "}"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "password",
+      "value": "rentit2026"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Health",
+      "description": "",
+      "item": [
+        {
+          "name": "Liveness",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/health"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// New identity for every run: fresh emails, and a random client IP (only used when the API trusts",
+                  "// X-Forwarded-For, TRUST_PROXY >= 1), so a re-run doesn't hit the sign-up limit.",
+                  "const id = Math.random().toString(36).slice(2, 10);",
+                  "pm.collectionVariables.set(\"runEmail\", `postman-${id}@rentxplay.test`);",
+                  "pm.collectionVariables.set(\"victimEmail\", `postman-victim-${id}@rentxplay.test`);",
+                  "const octet = () => 1 + Math.floor(Math.random() * 250);",
+                  "pm.collectionVariables.set(\"clientIp\", `10.${octet()}.${octet()}.${octet()}`);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 and status ok\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.expect(pm.response.json().status).to.eql(\"ok\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Readiness (database reachable)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/health/ready"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 ready, database ok\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.expect(pm.response.json()).to.deep.include({ status: \"ready\" });",
+                  "  pm.expect(pm.response.json().checks.database).to.eql(\"ok\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "API info",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"names the API and version\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.expect(pm.response.json()).to.eql({ name: \"rentxplay-api\", version: \"v1\" });",
+                  "});",
+                  "pm.test(\"security headers from helmet\", () => {",
+                  "  pm.expect(pm.response.headers.get(\"X-Content-Type-Options\")).to.eql(\"nosniff\");",
+                  "  pm.expect(pm.response.headers.get(\"Strict-Transport-Security\")).to.include(\"max-age\");",
+                  "  pm.expect(pm.response.headers.has(\"X-Powered-By\")).to.be.false;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Auth",
+      "description": "",
+      "item": [
+        {
+          "name": "Sign up (web)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/signup",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{runEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"201 with user and access token\", () => {",
+                  "  pm.response.to.have.status(201);",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.user.email).to.eql(pm.collectionVariables.get(\"runEmail\"));",
+                  "  pm.expect(body.user).to.include({ name: null, phone: null, phoneVerified: false, emailVerified: false });",
+                  "  pm.expect(body.accessToken).to.be.a(\"string\");",
+                  "  pm.expect(body).to.not.have.property(\"refreshToken\");",
+                  "  pm.collectionVariables.set(\"accessToken\", body.accessToken);",
+                  "});",
+                  "pm.test(\"refresh cookie is HttpOnly, Secure, SameSite=Lax, limited to the auth routes\", () => {",
+                  "  const cookie = pm.response.headers.all().filter((h) => h.key.toLowerCase() === \"set-cookie\").map((h) => h.value).find((v) => v.startsWith(\"rx_refresh=\")) || \"\";",
+                  "  pm.expect(cookie).to.include(\"HttpOnly\").and.include(\"Secure\").and.include(\"SameSite=Lax\").and.include(\"Path=/api/v1/auth\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sign up again with the same email \u2192 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/signup",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{runEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"409 EMAIL_TAKEN (case-insensitive)\", () => {",
+                  "  pm.response.to.have.status(409);",
+                  "  pm.expect(err.code).to.eql(\"EMAIL_TAKEN\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sign up with a weak password \u2192 400",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/signup",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"weak-{{runEmail}}\",\n  \"password\": \"abcdefgh\",\n  \"role\": \"admin\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"400 VALIDATION_FAILED with the form message\", () => {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(err.code).to.eql(\"VALIDATION_FAILED\");",
+                  "  pm.expect(err.fields.password).to.eql(\"Use at least one letter and one number.\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sign up with the same email in CAPITALS \u2192 409 (no duplicates)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/signup",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{runEmailUpper}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"runEmailUpper\", pm.collectionVariables.get(\"runEmail\").toUpperCase());"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"409 EMAIL_TAKEN: one address, one account\", () => {",
+                  "  pm.response.to.have.status(409);",
+                  "  pm.expect(err.code).to.eql(\"EMAIL_TAKEN\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Google sign-in with a forged token \u2192 refused",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/google",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"idToken\": \"{{forgedGoogleToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// A token that claims a verified email but isn't signed by Google.",
+                  "const b64 = (o) => btoa(JSON.stringify(o)).replace(/=+$/, \"\").replace(/\\+/g, \"-\").replace(/\\//g, \"_\");",
+                  "pm.collectionVariables.set(\"forgedGoogleToken\", `${b64({ alg: \"RS256\", kid: \"fake\" })}.${b64({ iss: \"https://accounts.google.com\", sub: \"1\", email: pm.collectionVariables.get(\"runEmail\"), email_verified: true, exp: 9999999999 })}.c2lnbmF0dXJl`);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"401 INVALID_GOOGLE_TOKEN (or 503 when Google sign-in isn't configured)\", () => {",
+                  "  pm.expect([401, 503]).to.include(pm.response.code);",
+                  "  pm.expect([\"INVALID_GOOGLE_TOKEN\", \"GOOGLE_SIGNIN_UNAVAILABLE\"]).to.include(err.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Log in with a wrong password \u2192 401",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{runEmail}}\",\n  \"password\": \"wrong-pass-1\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"401 INVALID_CREDENTIALS\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "  pm.expect(err.code).to.eql(\"INVALID_CREDENTIALS\");",
+                  "  pm.collectionVariables.set(\"wrongPasswordBody\", pm.response.text());",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Log in with an unknown email \u2192 same 401",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"nobody-{{runEmail}}\",\n  \"password\": \"wrong-pass-1\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"identical answer to a wrong password (no account enumeration)\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "  pm.expect(pm.response.text()).to.eql(pm.collectionVariables.get(\"wrongPasswordBody\"));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Log in (mobile app)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{runEmail}}\",\n  \"password\": \"{{password}}\",\n  \"client\": \"mobile\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 with the refresh token in the body, no cookie\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.refreshToken).to.be.a(\"string\");",
+                  "  pm.expect(pm.response.headers.has(\"Set-Cookie\")).to.be.false;",
+                  "  pm.collectionVariables.set(\"accessToken\", body.accessToken);",
+                  "  pm.collectionVariables.set(\"refreshToken\", body.refreshToken);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Me",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/me"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 with the caller's own profile\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.expect(pm.response.json().email).to.eql(pm.collectionVariables.get(\"runEmail\"));",
+                  "  pm.expect(pm.response.json()).to.not.have.property(\"passwordHash\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Me without a token \u2192 401",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/me"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"401 UNAUTHENTICATED\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "  pm.expect(err.code).to.eql(\"UNAUTHENTICATED\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh (mobile) \u2014 rotates the token",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/refresh",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 with a new access token and a new refresh token\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.refreshToken).to.not.eql(pm.collectionVariables.get(\"refreshToken\"));",
+                  "  pm.collectionVariables.set(\"replacedToken\", pm.collectionVariables.get(\"refreshToken\"));",
+                  "  pm.collectionVariables.set(\"refreshToken\", body.refreshToken);",
+                  "  pm.collectionVariables.set(\"accessToken\", body.accessToken);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh with the replaced token (parallel tab, one grace)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/refresh",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{replacedToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 once within 30 s of the rotation, so two tabs don't log the user out\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh with the replaced token again \u2192 theft detected",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/refresh",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{replacedToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"401 INVALID_REFRESH_TOKEN\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "  pm.expect(err.code).to.eql(\"INVALID_REFRESH_TOKEN\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh with the newest token \u2192 every session was ended",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/refresh",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"401: reuse of a stolen token signs the user out everywhere\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Log in again (mobile)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{runEmail}}\",\n  \"password\": \"{{password}}\",\n  \"client\": \"mobile\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.collectionVariables.set(\"accessToken\", pm.response.json().accessToken);",
+                  "  pm.collectionVariables.set(\"refreshToken\", pm.response.json().refreshToken);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Log out (mobile)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/logout",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"204 No Content\", () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Me after logout \u2192 401 at once",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{accessToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/me"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"401 TOKEN_EXPIRED: logging out ends the access token immediately\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "  pm.expect(err.code).to.eql(\"TOKEN_EXPIRED\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh after logout \u2192 401",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/refresh",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"401: the logged-out token is dead\", () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Catalogue",
+      "description": "",
+      "item": [
+        {
+          "name": "Categories",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/categories"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 with groups, categories and spec fields\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  const groups = pm.response.json().data;",
+                  "  pm.expect(groups.length).to.be.above(0);",
+                  "  pm.expect(groups[0].categories[0]).to.have.keys(\"id\", \"slug\", \"name\", \"specSchema\", \"rulesNote\");",
+                  "});",
+                  "pm.test(\"cacheable for 5 minutes\", () => {",
+                  "  pm.expect(pm.response.headers.get(\"Cache-Control\")).to.eql(\"public, max-age=300\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4. Items",
+      "description": "",
+      "item": [
+        {
+          "name": "Search (default)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 with item cards and a cursor field\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.data.length).to.be.within(1, 20);",
+                  "  pm.expect(body).to.have.property(\"nextCursor\");",
+                  "  pm.collectionVariables.set(\"itemId\", body.data[0].id);",
+                  "  pm.collectionVariables.set(\"itemSlug\", body.data[0].slug);",
+                  "});",
+                  "pm.test(\"cards never include the exact location or pickup instructions\", () => {",
+                  "  for (const card of pm.response.json().data) {",
+                  "    pm.expect(card).to.not.have.any.keys(\"lat\", \"lng\", \"location\", \"pickupInstructions\", \"ownerId\");",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search by words",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?q=camera"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 and only matching items\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.expect(pm.response.json().data.length).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search by category",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?category=gaming"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"every result is in that category\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.response.json().data.forEach((card) => pm.expect(card.category.slug).to.eql(\"gaming\"));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search: delivery only",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?delivery=true"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"every result offers delivery\", () => {",
+                  "  pm.response.json().data.forEach((card) => pm.expect(card.deliveryFeePaise).to.not.eql(null));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search: sorted by price",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?sort=price"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"cheapest 1-day rate first\", () => {",
+                  "  const prices = pm.response.json().data.map((card) => card.pricesPaise.oneDay);",
+                  "  pm.expect(prices).to.eql([...prices].sort((a, b) => a - b));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search with dates (adds rent)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?from={{d40}}&to={{d43}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"each free item comes with the rent for those 3 days\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.response.json().data.forEach((card) => {",
+                  "    pm.expect(card.quote.days).to.eql(3);",
+                  "    pm.expect(card.quote.rentPaise).to.eql(card.quote.ratePaise * 3);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search page 1 (limit 2)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?limit=2"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"2 results and a next-page cursor\", () => {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.data.length).to.eql(2);",
+                  "  pm.expect(body.nextCursor).to.be.a(\"string\");",
+                  "  pm.collectionVariables.set(\"cursor\", body.nextCursor);",
+                  "  pm.collectionVariables.set(\"page1Ids\", JSON.stringify(body.data.map((c) => c.id)));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search page 2",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?limit=2&cursor={{cursor}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"different items from page 1\", () => {",
+                  "  const first = JSON.parse(pm.collectionVariables.get(\"page1Ids\"));",
+                  "  pm.response.json().data.forEach((card) => pm.expect(first).to.not.include(card.id));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search with bad filters \u2192 400",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?sort=distance&limit=99"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"400 with a message per field\", () => {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(err.fields).to.have.keys(\"sort\", \"limit\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search with only one date \u2192 400",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?from={{d5}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"400: both dates or neither\", () => {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(err.fields.to).to.eql(\"Pick both dates, or neither.\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Item detail by slug",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/ps5-2-controllers"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 with the full item\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  const item = pm.response.json();",
+                  "  pm.expect(item).to.include.keys(\"description\", \"inTheBox\", \"photos\", \"depositPaise\", \"owner\", \"reviews\");",
+                  "  pm.collectionVariables.set(\"ps5Id\", item.id);",
+                  "});",
+                  "pm.test(\"no exact location, pickup instructions or owner contact details\", () => {",
+                  "  const item = pm.response.json();",
+                  "  pm.expect(item).to.not.have.any.keys(\"lat\", \"lng\", \"pickupInstructions\");",
+                  "  pm.expect(item.owner).to.not.have.any.keys(\"email\", \"phone\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Item detail by id",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/{{ps5Id}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"same item\", () => pm.expect(pm.response.json().slug).to.eql(\"ps5-2-controllers\"));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown item \u2192 404",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/no-such-item"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"404 NOT_FOUND\", () => {",
+                  "  pm.response.to.have.status(404);",
+                  "  pm.expect(err.code).to.eql(\"NOT_FOUND\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Availability (next 60 days)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/ps5-2-controllers/availability?from={{d0}}&to={{d60}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 with inclusive unavailable ranges\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.unavailable).to.be.an(\"array\");",
+                  "  const taken = body.unavailable.find((r) => r.from > pm.collectionVariables.get(\"d0\"));",
+                  "  pm.collectionVariables.set(\"takenFrom\", taken ? taken.from : \"\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Quote: pickup, 3 days",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/ps5-2-controllers/quote",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"from\": \"{{d40}}\",\n  \"to\": \"{{d43}}\",\n  \"handover\": \"pickup\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"3-day rate, 10% fee, deposit, and the total adds up\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  const q = pm.response.json();",
+                  "  pm.expect(q.days).to.eql(3);",
+                  "  pm.expect(q.rentPaise).to.eql(q.ratePaise * 3);",
+                  "  pm.expect(q.serviceFeePaise).to.eql(Math.round(q.rentPaise * 0.1));",
+                  "  pm.expect(q.deliveryFeePaise).to.eql(0);",
+                  "  pm.expect(q.totalPaise).to.eql(q.rentPaise + q.serviceFeePaise + q.deliveryFeePaise + q.depositPaise);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Quote: delivery",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/ps5-2-controllers/quote",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"from\": \"{{d40}}\",\n  \"to\": \"{{d43}}\",\n  \"handover\": \"delivery\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"adds the owner's delivery fee\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.expect(pm.response.json().deliveryFeePaise).to.be.above(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Quote: dates already taken \u2192 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/ps5-2-controllers/quote",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"from\": \"{{takenFrom}}\",\n  \"to\": \"{{takenTo}}\",\n  \"handover\": \"pickup\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const from = pm.collectionVariables.get(\"takenFrom\");",
+                  "if (!from) { pm.execution.skipRequest ? pm.execution.skipRequest() : null; }",
+                  "const next = new Date(Date.parse(`${from}T00:00:00Z`) + 86400e3).toISOString().slice(0, 10);",
+                  "pm.collectionVariables.set(\"takenTo\", next);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"409 DATES_TAKEN\", () => {",
+                  "  pm.response.to.have.status(409);",
+                  "  pm.expect(err.code).to.eql(\"DATES_TAKEN\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Quote: shorter than the minimum \u2192 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/macbook-air-m3/quote",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"from\": \"{{d40}}\",\n  \"to\": \"{{d41}}\",\n  \"handover\": \"pickup\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"422 BELOW_MIN_DAYS\", () => {",
+                  "  pm.response.to.have.status(422);",
+                  "  pm.expect(err.code).to.eql(\"BELOW_MIN_DAYS\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Quote: longer than the maximum \u2192 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/jbl-partybox-310/quote",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"from\": \"{{d40}}\",\n  \"to\": \"{{d48}}\",\n  \"handover\": \"pickup\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"422 ABOVE_MAX_DAYS\", () => {",
+                  "  pm.response.to.have.status(422);",
+                  "  pm.expect(err.code).to.eql(\"ABOVE_MAX_DAYS\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Quote: delivery not offered \u2192 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/sony-a7-iii-kit/quote",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"from\": \"{{d40}}\",\n  \"to\": \"{{d43}}\",\n  \"handover\": \"delivery\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"422 DELIVERY_NOT_OFFERED\", () => {",
+                  "  pm.response.to.have.status(422);",
+                  "  pm.expect(err.code).to.eql(\"DELIVERY_NOT_OFFERED\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Quote: past date \u2192 400",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/ps5-2-controllers/quote",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"from\": \"{{dMinus1}}\",\n  \"to\": \"{{d2}}\",\n  \"handover\": \"pickup\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"400 with fields.from\", () => {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(err.fields.from).to.eql(\"Pick a pickup date from today on.\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Quote: saved address without logging in \u2192 401",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items/ps5-2-controllers/quote",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"from\": \"{{d40}}\",\n  \"to\": \"{{d43}}\",\n  \"handover\": \"delivery\",\n  \"addressId\": \"00000000-0000-4000-8000-000000000000\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"401 UNAUTHENTICATED\", () => {",
+                  "  pm.response.to.have.status(401);",
+                  "  pm.expect(err.code).to.eql(\"UNAUTHENTICATED\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Public search ignores an expired token",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{expiredLikeToken}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?limit=1"
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"expiredLikeToken\", \"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4IiwiZXhwIjoxfQ.invalid\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200: a stale token on a public route is treated as anonymous\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "5. Security",
+      "description": "",
+      "item": [
+        {
+          "name": "Forged token (alg: none) \u2192 401",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDAiLCJyb2xlIjoiYWRtaW4ifQ."
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/me"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"401: unsigned tokens are refused\", () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SQL injection in search",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?q=%27%20OR%20%271%27%3D%271"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"200 with no results: input is data, never SQL\", () => {",
+                  "  pm.response.to.have.status(200);",
+                  "  pm.expect(pm.response.json().data.length).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Wildcard % in search",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?q=%25"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"% is matched literally, not as 'everything'\", () => pm.expect(pm.response.json().data.length).to.eql(0));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Huge price filter \u2192 400",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/items?maxPricePaise=99999999999"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"400 instead of a database error\", () => {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(err.fields.maxPricePaise).to.eql(\"That price is too high.\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "100 KB crafted email (ReDoS) \u2192 400 at once",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"email\": \"{{longEmail}}\", \"password\": \"x\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"longEmail\", \"a@\" + \".\".repeat(100000) + \"@\");"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const err = (pm.response.json() || {}).error || {};",
+                  "",
+                  "pm.test(\"400 for the length, answered fast (no regex backtracking)\", () => {",
+                  "  pm.response.to.have.status(400);",
+                  "  pm.expect(err.fields.email).to.eql(\"Use an email address of 254 characters or fewer.\");",
+                  "  pm.expect(pm.response.responseTime).to.be.below(500);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "CORS: call from another website",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Origin",
+                "value": "https://evil.example"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"no Access-Control-Allow-Origin for an unknown site\", () => {",
+                  "  pm.expect(pm.response.headers.has(\"Access-Control-Allow-Origin\")).to.be.false;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sign up the brute-force target",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/signup",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{victimEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"201\", () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set(\"attempt\", \"0\");"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Brute force: wrong passwords until blocked",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{victimEmail}}\",\n  \"password\": \"guess-{{attempt}}-x1\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"attempt\", String(Number(pm.collectionVariables.get(\"attempt\") || \"0\") + 1));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const attempt = Number(pm.collectionVariables.get(\"attempt\"));",
+                  "if (attempt <= 5) {",
+                  "  pm.test(`attempt ${attempt}: password checked (401)`, () => pm.response.to.have.status(401));",
+                  "  postman.setNextRequest(\"Brute force: wrong passwords until blocked\");",
+                  "} else {",
+                  "  pm.test(\"attempt 6: blocked with 429 RATE_LIMITED and Retry-After\", () => {",
+                  "    pm.response.to.have.status(429);",
+                  "    pm.expect(pm.response.json().error.code).to.eql(\"RATE_LIMITED\");",
+                  "    pm.expect(Number(pm.response.headers.get(\"Retry-After\"))).to.be.above(0);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Brute force: the right password is refused too",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Forwarded-For",
+                "value": "{{clientIp}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/v1/auth/login",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{victimEmail}}\",\n  \"password\": \"{{password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"429: a correct guess after the limit gets nothing\", () => pm.response.to.have.status(429));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

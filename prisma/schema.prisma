@@ -114,7 +114,12 @@ model User {
   /// +91XXXXXXXXXX. Added and verified by OTP after sign-up, before the first booking.
   phone           String?   @unique
   phoneVerifiedAt DateTime? @map("phone_verified_at") @db.Timestamptz(6)
-  passwordHash    String    @map("password_hash")
+  /// Null for accounts that sign in only with Google.
+  passwordHash    String?   @map("password_hash")
+  /// Google's stable user id ("sub"); the link between a Google account and this user.
+  googleSub       String?   @unique @map("google_sub")
+  /// When we last had proof the user owns `email` (Google said email_verified; later: email link).
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(6)
   role            UserRole  @default(user)
   kycStatus       KycStatus @default(none) @map("kyc_status")
   avatarKey       String?   @map("avatar_key")
@@ -155,6 +160,8 @@ model RefreshToken {
   expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
   revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
   replacedBy String?   @map("replaced_by") @db.Uuid
+  /// Set when this replaced token used its one parallel-refresh grace (see tokens.ts).
+  graceUsedAt DateTime? @map("grace_used_at") @db.Timestamptz(6)
   userAgent  String?   @map("user_agent")
   ip         String?
   createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)

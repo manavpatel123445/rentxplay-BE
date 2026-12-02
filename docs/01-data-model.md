@@ -66,10 +66,12 @@ erDiagram
 | --- | --- | --- |
 | `id` | uuid PK | |
 | `name` | text, **null** | Added after sign-up (`PATCH /me`); 2–60 characters |
-| `email` | citext, unique | Lower-cased; login id |
+| `email` | citext, unique | Trimmed, NFKC-normalised, lower-cased; login id |
 | `phone` | text, **null**, unique | Saved only after OTP verification, as `+91XXXXXXXXXX`. Many users may have no phone (Postgres allows many NULLs in a unique index) |
 | `phone_verified_at` | timestamptz, null | Set by OTP (FR-02) |
-| `password_hash` | text | bcrypt, cost 12 |
+| `password_hash` | text, **null** | bcrypt, cost 12. Null for Google-only accounts |
+| `google_sub` | text, null, unique | Google's stable user id; the link to a Google account |
+| `email_verified_at` | timestamptz, null | When the email was proven to be the user's (Google sign-in; later an email link) |
 | `role` | `user_role` | Default `user` |
 | `kyc_status` | `kyc_status` | Mock KYC in Phase 2 (FR-05) |
 | `avatar_url` | text, null | S3 key |

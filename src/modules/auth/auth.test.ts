@@ -4,6 +4,7 @@
  */
 import { afterAll, beforeEach, describe, expect, test } from "@jest/globals";
 import { createHash, randomUUID } from "node:crypto";
+import { SignJWT } from "jose";
 import request from "supertest";
 import { z } from "zod";
 import { createApp } from "../../app.ts";
@@ -20,6 +21,7 @@ const userBody = z.strictObject({
   name: z.string().nullable(),
   phone: z.string().nullable(),
   phoneVerified: z.boolean(),
+  emailVerified: z.boolean(),
 });
 const sessionBody = z.strictObject({ user: userBody, accessToken: z.string().min(20) });
 const mobileSessionBody = sessionBody.extend({ refreshToken: z.string().min(20) });
@@ -128,6 +130,28 @@ describe("POST /api/v1/auth/signup", () => {
   });
 });
 
+describe("no duplicate accounts", () => {
+  test("one address written differently (case, spaces, Unicode forms) is one account", async () => {
+    const email = newEmail();
+    expect((await signUp(email)).status).toBe(201);
+    const fullwidth = email.replace("test", "ｔｅｓｔ"); // fullwidth letters, NFKC-equal to ASCII
+    for (const variant of [email.toUpperCase(), `  ${email}  `, fullwidth]) {
+      resetRateLimits();
+      const res = await signUp(variant);
+      expect([res.status, errorOf(res).code]).toEqual([409, "EMAIL_TAKEN"]);
+    }
+    resetRateLimits();
+    expect((await logIn(fullwidth)).status).toBe(200);
+  });
+
+  test("simultaneous sign-ups with one email create exactly one account", async () => {
+    const email = newEmail();
+    const results = await Promise.all(Array.from({ length: 5 }, () => signUp(email)));
+    expect(results.map((res) => res.status).sort()).toEqual([201, 409, 409, 409, 409]);
+    expect(await prisma.user.count({ where: { email } })).toBe(1);
+  });
+});
+
 describe("POST /api/v1/auth/login", () => {
   test("200 with { user, accessToken } and the refresh cookie", async () => {
     const email = newEmail();
@@ -178,8 +202,36 @@ describe("POST /api/v1/auth/login", () => {
     expect(Number(sixth.get("Retry-After"))).toBeGreaterThan(0);
   });
 
-  test("429 after 20 failed attempts in 15 minutes from one IP, even with different emails", async () => {
-    for (let i = 0; i < 20; i++) expect((await logIn(newEmail(), "wrong-pass-1")).status).toBe(401);
+  test("strangers' wrong passwords from other IPs don't lock the owner out", async () => {
+    const email = newEmail();
+    await signUp(email);
+    resetRateLimits();
+    const fromIp = (ip: string, password: string) =>
+      request(createApp().set("trust proxy", true)).post("/api/v1/auth/login").set("X-Forwarded-For", ip).send({ email, password });
+    for (let i = 0; i < 5; i++) expect((await fromIp(`198.51.100.${i + 1}`, "wrong-pass-1")).status).toBe(401);
+    expect((await fromIp("203.0.113.9", PASSWORD)).status).toBe(200);
+  });
+
+  test("an email gets at most 30 wrong passwords in 15 minutes from all IPs together", async () => {
+    const email = newEmail();
+    await signUp(email);
+    resetRateLimits();
+    const fromIp = (ip: string) =>
+      request(createApp().set("trust proxy", true)).post("/api/v1/auth/login").set("X-Forwarded-For", ip).send({ email, password: "wrong-pass-1" });
+    for (let i = 0; i < 30; i++) expect((await fromIp(`198.51.100.${i + 1}`)).status).toBe(401);
+    expect((await fromIp("203.0.113.9")).status).toBe(429);
+  });
+
+  test("a very long dotted email is refused at once (no regex backtracking)", async () => {
+    const started = performance.now();
+    const res = await request(app).post("/api/v1/auth/login").send({ email: `a@${".".repeat(100_000)}@`, password: "x" });
+    expect(res.status).toBe(400);
+    expect(errorOf(res).fields?.email).toBe("Use an email address of 254 characters or fewer.");
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  test("429 after 50 failed attempts in 15 minutes from one IP, even with different emails", async () => {
+    for (let i = 0; i < 50; i++) expect((await logIn(newEmail(), "wrong-pass-1")).status).toBe(401);
     expect((await logIn(newEmail(), "wrong-pass-1")).status).toBe(429);
   });
 
@@ -241,10 +293,40 @@ describe("refresh tokens", () => {
     expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", refreshCookie(b))).status).toBe(200);
   });
 
+  test("a replaced token gets one grace refresh only; a second reuse ends every session", async () => {
+    const first = refreshCookie(await signUp());
+    const second = refreshCookie(await request(app).post("/api/v1/auth/refresh").set("Cookie", first));
+
+    expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", first)).status).toBe(200);
+    expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", first)).status).toBe(401);
+    expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", second)).status).toBe(401);
+  });
+
+  test("reusing a revoked token after it expired still ends every session", async () => {
+    const first = refreshCookie(await signUp());
+    const second = refreshCookie(await request(app).post("/api/v1/auth/refresh").set("Cookie", first));
+    await ageRotation(first);
+    const tokenHash = createHash("sha256").update(first.slice("rx_refresh=".length)).digest("hex");
+    await prisma.refreshToken.update({ where: { tokenHash }, data: { expiresAt: new Date(Date.now() - 1000) } });
+
+    expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", first)).status).toBe(401);
+    expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", second)).status).toBe(401);
+  });
+
   test("a replaced token gets no grace after logout", async () => {
     const first = refreshCookie(await signUp());
     const second = refreshCookie(await request(app).post("/api/v1/auth/refresh").set("Cookie", first));
     expect((await request(app).post("/api/v1/auth/logout").set("Cookie", second)).status).toBe(204);
+    expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", first)).status).toBe(401);
+  });
+
+  test("an account keeps at most 10 signed-in devices; the oldest is signed out", async () => {
+    const email = newEmail();
+    const first = refreshCookie(await signUp(email));
+    for (let i = 0; i < 10; i++) {
+      resetRateLimits();
+      expect((await logIn(email)).status).toBe(200);
+    }
     expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", first)).status).toBe(401);
   });
 
@@ -256,6 +338,14 @@ describe("refresh tokens", () => {
     expect(refreshSetCookie(out)).toMatch(/^rx_refresh=;/);
 
     expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", cookie)).status).toBe(401);
+  });
+
+  test("a refresh made with the cookie never returns the refresh token in the body, even if asked", async () => {
+    const cookie = refreshCookie(await signUp());
+    const res = await request(app).post("/api/v1/auth/refresh").set("Cookie", cookie).send({ client: "mobile" });
+    expect(res.status).toBe(200);
+    expect(res.body).not.toHaveProperty("refreshToken");
+    expect(refreshSetCookie(res)).toBeDefined();
   });
 
   test("the Flutter app gets the refresh token in the body instead of a cookie", async () => {
@@ -273,6 +363,12 @@ describe("refresh tokens", () => {
 });
 
 describe("POST /api/v1/auth/refresh limit", () => {
+  test("calls with no token at all aren't counted, so they can't block real refreshes", async () => {
+    for (let i = 0; i < 40; i++) expect((await request(app).post("/api/v1/auth/refresh")).status).toBe(401);
+    const cookie = refreshCookie(await signUp());
+    expect((await request(app).post("/api/v1/auth/refresh").set("Cookie", cookie)).status).toBe(200);
+  });
+
   test("429 after 30 refreshes in 15 minutes from one IP", async () => {
     for (let i = 0; i < 30; i++) {
       expect((await request(app).post("/api/v1/auth/refresh").send({ refreshToken: "not-a-real-token" })).status).toBe(401);
@@ -288,7 +384,7 @@ describe("GET /api/v1/me", () => {
 
     const res = await request(app).get("/api/v1/me").set("Authorization", `Bearer ${accessToken}`);
     expect(res.status).toBe(200);
-    expect(userBody.parse(res.body)).toEqual({ id: user.id, email, name: null, phone: null, phoneVerified: false });
+    expect(userBody.parse(res.body)).toEqual({ id: user.id, email, name: null, phone: null, phoneVerified: false, emailVerified: false });
   });
 
   test("401 UNAUTHENTICATED without a token or with a forged one", async () => {
@@ -311,6 +407,45 @@ describe("GET /api/v1/me", () => {
     await prisma.user.update({ where: { id: user.id }, data: { blockedAt: null, deletedAt: new Date() } });
     const deleted = await me();
     expect([deleted.status, errorOf(deleted).code]).toEqual([401, "UNAUTHENTICATED"]);
+  });
+
+  test("logging out ends the access token at once, not 15 minutes later", async () => {
+    const res = await request(app).post("/api/v1/auth/signup").send({ email: newEmail(), password: PASSWORD, client: "mobile" });
+    const { accessToken, refreshToken } = mobileSessionBody.parse(res.body);
+    const me = () => request(app).get("/api/v1/me").set("Authorization", `Bearer ${accessToken}`);
+    expect((await me()).status).toBe(200);
+
+    expect((await request(app).post("/api/v1/auth/logout").send({ refreshToken })).status).toBe(204);
+    const after = await me();
+    expect([after.status, errorOf(after).code]).toEqual([401, "TOKEN_EXPIRED"]);
+  });
+
+  test("when a stolen refresh token is detected, the thief's access tokens stop working too", async () => {
+    const first = await request(app).post("/api/v1/auth/signup").send({ email: newEmail(), password: PASSWORD, client: "mobile" });
+    const stolen = mobileSessionBody.parse(first.body).refreshToken;
+    const rotated = mobileSessionBody.omit({ user: true }).parse((await request(app).post("/api/v1/auth/refresh").send({ refreshToken: stolen })).body);
+    expect((await request(app).get("/api/v1/me").set("Authorization", `Bearer ${rotated.accessToken}`)).status).toBe(200);
+
+    // Replayed twice (past the one-time grace): theft detected, every session ends.
+    await request(app).post("/api/v1/auth/refresh").send({ refreshToken: stolen });
+    await request(app).post("/api/v1/auth/refresh").send({ refreshToken: stolen });
+    expect((await request(app).get("/api/v1/me").set("Authorization", `Bearer ${rotated.accessToken}`)).status).toBe(401);
+  });
+
+  test("an access token without a session id is refused", async () => {
+    const { user } = sessionBody.parse((await signUp()).body);
+    const secret = new TextEncoder().encode(process.env["JWT_ACCESS_SECRET"] ?? "");
+    const noSid = await new SignJWT({ role: "user" })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setSubject(user.id)
+      .setIssuer("rentxplay-api")
+      .setAudience("rentxplay")
+      .setIssuedAt()
+      .setExpirationTime("15m")
+      .sign(secret);
+    const res = await request(app).get("/api/v1/me").set("Authorization", `Bearer ${noSid}`);
+    // Genuine but from before session-bound tokens: refresh, don't log out.
+    expect([res.status, errorOf(res).code]).toEqual([401, "TOKEN_EXPIRED"]);
   });
 
   test("429 after 100 requests a minute from one user", async () => {

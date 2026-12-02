@@ -5,6 +5,7 @@ import helmet from "helmet";
 import { env } from "./config/env.ts";
 import { errorHandler, notFound } from "./middlewares/errors.ts";
 import { apiLimit } from "./middlewares/rate-limit.ts";
+import { webProxy } from "./middlewares/web-proxy.ts";
 import { authRouter } from "./modules/auth/auth.routes.ts";
 import { categoriesRouter } from "./modules/catalogue/categories.routes.ts";
 import { itemsRouter } from "./modules/items/items.routes.ts";
@@ -21,8 +22,11 @@ export function createApp() {
   app.set("trust proxy", env.trustProxyHops);
   app.use(helmet());
   app.use(cors({ origin: env.corsOrigins, credentials: true }));
-  app.use(express.json({ limit: "1mb" }));
+  // The largest real body (a Google ID token, a quote) is a few KB; photos go straight to S3.
+  app.use(express.json({ limit: "100kb" }));
   app.use(cookieParser());
+  // Before any rate limit: the website server may vouch for its visitor's IP.
+  app.use(webProxy);
 
   app.use(healthRouter);
 

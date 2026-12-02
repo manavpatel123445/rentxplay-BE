@@ -1,14 +1,26 @@
 import { createApp } from "./app.ts";
 import { env } from "./config/env.ts";
+import { closeRedis } from "./lib/redis.ts";
 
 const server = createApp().listen(env.port, () => {
   console.log(`rentxplay-api listening on http://localhost:${env.port} (${env.nodeEnv})`);
 });
 
+if (env.isProduction && !env.redisUrl) {
+  console.warn("REDIS_URL is not set: rate limits are counted per instance and reset on every deploy.");
+}
+
+// Slow clients can't hold a connection for long (slow-loris): headers must arrive within 15 s and
+// the whole request within 30 s. Node's defaults are 60 s and 300 s.
+server.headersTimeout = 15_000;
+server.requestTimeout = 30_000;
+
 // Stop taking new requests, let open ones finish, then exit (Docker, Render, Ctrl+C).
 function shutdown(signal: NodeJS.Signals) {
   console.log(`${signal} received, shutting down`);
-  server.close(() => process.exit(0));
+  server.close(() => {
+    void closeRedis().finally(() => process.exit(0));
+  });
   setTimeout(() => process.exit(1), 10_000).unref();
 }
 

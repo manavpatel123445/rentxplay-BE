@@ -6,17 +6,31 @@ import { z } from "zod";
  * are added later (PATCH /me, POST /me/phone).
  */
 
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Linear: dots are outside the repeated character classes, so there is only one way to match.
+// (The earlier /^[^\s@]+@[^\s@]+\.[^\s@]+$/ backtracked quadratically on "a@....@".)
+const EMAIL = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+/** RFC 5321's limit for a whole address. */
+const EMAIL_MAX = 254;
 export const PASSWORD_MIN = 8;
 /** bcrypt only reads the first 72 bytes. */
 export const PASSWORD_MAX = 72;
 
+/**
+ * Trimmed, Unicode-normalised (NFKC: "ａ" and "a" are one letter) and lower-cased, so one address
+ * written different ways is always the same account. Use for every email the API receives.
+ */
+export const normaliseEmail = (value: string) => value.trim().normalize("NFKC").toLowerCase();
+
 const email = z
   .string({ error: "Enter your email address." })
-  .trim()
-  .toLowerCase()
-  .min(1, "Enter your email address.")
-  .regex(EMAIL, "Enter an email like name@example.com.");
+  .transform(normaliseEmail)
+  .pipe(
+    z
+      .string()
+      .min(1, "Enter your email address.")
+      .max(EMAIL_MAX, `Use an email address of ${EMAIL_MAX} characters or fewer.`)
+      .regex(EMAIL, "Enter an email like name@example.com."),
+  );
 
 /** One message per problem, checked in the same order as the web form. */
 const newPassword = z.string({ error: "Enter a password." }).superRefine((value, ctx) => {
@@ -48,6 +62,31 @@ export const refreshSchema = z.object({
   refreshToken: z.string().min(1).optional(),
   client,
 });
+
+/** The ID token the web or app got from Google Sign-In. */
+export const googleSchema = z.object({
+  idToken: z.string({ error: "Sign in with Google again." }).min(1, "Sign in with Google again.").max(4096, "Sign in with Google again."),
+  /** The random value the website gave Google Sign-In; must match the token's `nonce` claim. */
+  nonce: z.string().min(16, "Sign in with Google again.").max(128, "Sign in with Google again.").optional(),
+  client,
+});
+
+/** The website's redirect sign-in: Google's one-time code plus what the website kept for it. */
+export const googleCodeSchema = z.object({
+  code: z.string({ error: "Sign in with Google again." }).min(1, "Sign in with Google again.").max(2048, "Sign in with Google again."),
+  /** PKCE verifier (RFC 7636: 43–128 unreserved characters). */
+  codeVerifier: z.string({ error: "Sign in with Google again." }).regex(/^[A-Za-z0-9._~-]{43,128}$/, "Sign in with Google again."),
+  /** The exact redirect URI the website sent to Google; Google checks they match. */
+  redirectUri: z.url({ error: "Sign in with Google again." }).max(2048, "Sign in with Google again."),
+  nonce: z.string({ error: "Sign in with Google again." }).min(16, "Sign in with Google again.").max(128, "Sign in with Google again."),
+  client,
+});
+
+/** POST /me/google/code: the same, without `client` (no new session is made). */
+export const googleCodeLinkSchema = googleCodeSchema.omit({ client: true });
+
+/** POST /me/google: the same token and nonce, without `client` (no new session is made). */
+export const googleLinkSchema = googleSchema.omit({ client: true });
 
 export type SignupInput = z.output<typeof signupSchema>;
 export type LoginInput = z.output<typeof loginSchema>;

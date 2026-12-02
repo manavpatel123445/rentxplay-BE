@@ -19,10 +19,46 @@ function required(name: string): string {
   return value;
 }
 
-function readSecret(name: string): Uint8Array {
+/** Values known from this repository (CI, docs); never acceptable outside tests. */
+const PUBLIC_SECRETS = new Set(["ci-only-secret-not-used-anywhere-else-0123456789"]);
+
+/**
+ * At least 32 characters everywhere. In production also refuses low-variety values
+ * ("aaaa…", "abcabc…") and secrets published in this repository, which anyone could guess.
+ * Generate one: node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+ */
+function readSecret(name: string, strict: boolean): Uint8Array {
   const value = required(name);
   if (value.length < 32) throw new Error(`${name} must be at least 32 characters.`);
+  if (strict && (new Set(value).size < 16 || PUBLIC_SECRETS.has(value))) {
+    throw new Error(`${name} is too easy to guess. Use 48 random bytes (see .env.example).`);
+  }
   return new TextEncoder().encode(value);
+}
+
+/** Like readSecret, for a secret that may be left unset. Returned as text. */
+function readOptionalSecret(name: string): string | undefined {
+  if (!process.env[name]) return undefined;
+  readSecret(name, process.env.NODE_ENV === "production");
+  return process.env[name];
+}
+
+/**
+ * The Web OAuth client the client secret belongs to (used for the website's code exchange). With
+ * one id in GOOGLE_CLIENT_IDS that id is used; with several, GOOGLE_WEB_CLIENT_ID must say which,
+ * because sending another client's id with this secret fails every website Google sign-in.
+ */
+function readWebClientId(): string | undefined {
+  const ids = (process.env.GOOGLE_CLIENT_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean);
+  const explicit = process.env.GOOGLE_WEB_CLIENT_ID?.trim();
+  if (explicit) {
+    if (!ids.includes(explicit)) throw new Error("GOOGLE_WEB_CLIENT_ID must be one of GOOGLE_CLIENT_IDS.");
+    return explicit;
+  }
+  if (process.env.GOOGLE_CLIENT_SECRET && ids.length > 1) {
+    throw new Error("GOOGLE_CLIENT_IDS lists several clients: set GOOGLE_WEB_CLIENT_ID to the Web client the GOOGLE_CLIENT_SECRET belongs to.");
+  }
+  return ids[0];
 }
 
 const NODE_ENVS = ["development", "test", "production"] as const;
@@ -69,9 +105,15 @@ export const env = {
     ? readInt("TRUST_PROXY", required("TRUST_PROXY"), 1, 0, 5)
     : readInt("TRUST_PROXY", process.env.TRUST_PROXY, 0, 0, 5),
   auth: {
-    accessSecret: readSecret("JWT_ACCESS_SECRET"),
+    accessSecret: readSecret("JWT_ACCESS_SECRET", isProduction),
     accessTtlSeconds: 15 * 60,
     refreshTtlDays: 30,
+    /**
+     * libuv worker threads (UV_THREADPOOL_SIZE, default 4). Password hashing uses all but one, so
+     * token signing (WebCrypto) and DNS lookups for database connections always get a thread.
+     * Set UV_THREADPOOL_SIZE to the number of cores in production.
+     */
+    hashingThreads: Math.max(1, readInt("UV_THREADPOOL_SIZE", process.env.UV_THREADPOOL_SIZE, 4, 1, 1024) - 1),
     /** bcrypt cost (NFR: 12). Tests may lower it to stay fast; production may not go below 12. */
     bcryptCost: readInt("BCRYPT_COST", process.env.BCRYPT_COST, 12, isProduction ? 12 : 4, 15),
   },
@@ -80,6 +122,33 @@ export const env = {
    * demo photos (its public/items folder), so the default is the web app's address.
    */
   mediaBaseUrl: readOrigins("MEDIA_BASE_URL", "http://localhost:3000")[0] ?? "http://localhost:3000",
+  /**
+   * Shared secret the website's Next.js server sends in X-Web-Proxy-Key, so the API believes its
+   * X-Client-IP header (see web-proxy.ts). Optional; at least 32 random characters when set.
+   */
+  webProxySecret: readOptionalSecret("WEB_PROXY_SECRET"),
+  google: {
+    /**
+     * OAuth client ids whose Google ID tokens we accept (web, Android, iOS), comma-separated.
+     * Empty: Google sign-in answers 503 and only email + password works.
+     */
+    clientIds: (process.env.GOOGLE_CLIENT_IDS ?? "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean),
+    /**
+     * For the website's redirect sign-in (POST /auth/google/code): the Web client's id (default: the
+     * first of GOOGLE_CLIENT_IDS) and its client secret, used only to swap Google's one-time code for
+     * the user's ID token. Empty secret: that route answers 503.
+     */
+    webClientId: readWebClientId(),
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET || undefined,
+  },
+  /**
+   * Shared store for rate-limit counters (redis:// or rediss://). Required once more than one API
+   * instance runs; without it each instance counts on its own and a deploy resets every count.
+   */
+  redisUrl: process.env.REDIS_URL || undefined,
   /** Comma-separated list of web origins allowed to call the API. */
   corsOrigins: readOrigins("CORS_ORIGINS", "http://localhost:3000"),
 } as const;
