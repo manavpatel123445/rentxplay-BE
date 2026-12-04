@@ -6,9 +6,11 @@ import { env } from "./config/env.ts";
 import { errorHandler, notFound } from "./middlewares/errors.ts";
 import { apiLimit } from "./middlewares/rate-limit.ts";
 import { webProxy } from "./middlewares/web-proxy.ts";
+import { adminRouter } from "./modules/admin/admin.routes.ts";
 import { authRouter } from "./modules/auth/auth.routes.ts";
 import { categoriesRouter } from "./modules/catalogue/categories.routes.ts";
 import { itemsRouter } from "./modules/items/items.routes.ts";
+import { uploadsRouter } from "./modules/uploads/uploads.routes.ts";
 import { meRouter } from "./modules/users/me.routes.ts";
 import { healthRouter } from "./routes/health.ts";
 
@@ -39,7 +41,9 @@ export function createApp() {
   api.use("/auth", authRouter);
   api.use(meRouter);
   api.use(categoriesRouter);
+  api.use(uploadsRouter);
   api.use(itemsRouter);
+  api.use("/admin", adminRouter);
   app.use(env.apiBasePath, api);
 
   app.use(notFound);

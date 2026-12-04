@@ -166,7 +166,7 @@ OTP codes, rate-limit counters and login attempt counts live in **Redis** with T
 | `area` | text | Neighbourhood shown publicly |
 | `lat`, `lng` | double precision | Exact point, never returned to the public API; used for distance |
 | `pickup_instructions` | text, null | Shown only after payment |
-| `status` | `item_status` | MVP: new listings go `live` straight away; Phase 2: `pending_review` |
+| `status` | `item_status` | Starts as `pending_review` on create; becomes `live` after admin approval |
 | `rejection_reason` | text, null | |
 | `rating_avg`, `rating_count` | numeric(2,1), int | Cached from reviews |
 | `deleted_at` | timestamptz, null | |
@@ -265,6 +265,8 @@ OTP codes, rate-limit counters and login attempt counts live in **Redis** with T
 **`messages`** — `booking_id`, `sender_id`, `body` (up to 2,000 characters), `photo_s3_key`, `read_at`. Chat is per booking (FR-26).
 
 **`notifications`** — `user_id`, `type` (`booking_requested`, `booking_approved`, `payment_due`, `return_reminder`…), `data` jsonb, `read_at`. Email and push are sent by BullMQ workers; this table backs the in-app list (S12).
+
+**`item_reports`** — `item_id`, `reporter_id`, `reason` (`scam`, `wrong`, `prohibited`, `other`), `details` (up to 500 characters). Unique on `(item_id, reporter_id)`: one report per renter per listing.
 
 ## Constraints that protect the business rules
 

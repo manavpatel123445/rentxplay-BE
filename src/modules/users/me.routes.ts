@@ -1,12 +1,15 @@
-import { Router } from "express";
+import { type Request, Router } from "express";
 import { prisma } from "../../lib/db.ts";
 import { HttpError } from "../../lib/http-error.ts";
+import { readCookie } from "../../lib/request.ts";
+import { isUuid, parseBody } from "../../lib/validate.ts";
 import { rateLimit } from "../../middlewares/rate-limit.ts";
 import { authOf, requireAuth } from "../../middlewares/require-auth.ts";
-import { parseBody } from "../../lib/validate.ts";
+import { cookieOptions, REFRESH_COOKIE } from "../auth/auth.routes.ts";
 import { connectGoogle, resendVerificationEmail, toPublicUser } from "../auth/auth.service.ts";
 import { googleCodeLinkSchema, googleLinkSchema } from "../auth/auth.schemas.ts";
 import { exchangeGoogleCode, verifyGoogleIdToken } from "../auth/google.ts";
+import { hashToken } from "../auth/tokens.ts";
 
 export const meRouter = Router();
 
@@ -16,6 +19,43 @@ meRouter.get("/me", ...requireAuth, async (req, res) => {
   const user = await prisma.user.findUnique({ where: { id: authOf(req).userId } });
   if (!user) throw new HttpError(401, "UNAUTHENTICATED", "Log in to continue.");
   res.json(toPublicUser(user));
+});
+
+/** Active (non-revoked, non-expired) sessions for the logged-in user; never exposes token hashes. */
+meRouter.get("/me/sessions", ...requireAuth, async (req, res) => {
+  const auth = authOf(req);
+  const cookieToken = readCookie(req, REFRESH_COOKIE);
+  const cookieHash = cookieToken ? hashToken(cookieToken) : undefined;
+  const rows = await prisma.refreshToken.findMany({
+    where: { userId: auth.userId, revokedAt: null, expiresAt: { gt: new Date() } },
+    orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+    select: { id: true, ip: true, userAgent: true, createdAt: true, tokenHash: true },
+  });
+  res.json({
+    data: rows.map((row) => ({
+      id: row.id,
+      ip: row.ip,
+      userAgent: row.userAgent,
+      createdAt: row.createdAt.toISOString(),
+      current: row.id === auth.sessionId || (cookieHash !== undefined && row.tokenHash === cookieHash),
+    })),
+  });
+});
+
+/** Revokes one session owned by the caller; returns 404 for unknown or another user's session. */
+meRouter.delete("/me/sessions/:id", ...requireAuth, async (req: Request<{ id: string }>, res) => {
+  const id = req.params.id;
+  if (!isUuid(id)) throw new HttpError(404, "NOT_FOUND", "Session not found.");
+  const auth = authOf(req);
+  const { count } = await prisma.refreshToken.updateMany({
+    where: { id, userId: auth.userId, revokedAt: null, expiresAt: { gt: new Date() } },
+    data: { revokedAt: new Date() },
+  });
+  if (count === 0) throw new HttpError(404, "NOT_FOUND", "Session not found.");
+  if (id === auth.sessionId && readCookie(req, REFRESH_COOKIE) !== undefined) {
+    res.clearCookie(REFRESH_COOKIE, cookieOptions);
+  }
+  res.status(204).end();
 });
 
 /**

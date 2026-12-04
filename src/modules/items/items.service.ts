@@ -7,13 +7,14 @@ import { coarse, distanceKm } from "../../lib/geo.ts";
 import { HttpError } from "../../lib/http-error.ts";
 import { decodeCursor, encodeCursor } from "../../lib/pagination.ts";
 import { type PriceTiers, quote, rentFor } from "../../lib/pricing.ts";
+import { isUuid } from "../../lib/validate.ts";
 import type { QuoteInput, SearchQuery } from "./items.schemas.ts";
 
 /** Bookings that hold the item's dates (the same set as the bookings_no_overlap constraint). */
 export const ACTIVE_BOOKING: BookingStatus[] = ["approved", "paid", "picked_up"];
 
 /** What anyone may see: live, not deleted, owner in good standing, category and group switched on. */
-const visible = {
+export const visible = {
   status: "live",
   deletedAt: null,
   owner: { blockedAt: null, deletedAt: null },
@@ -31,15 +32,14 @@ function freeBetween(from: string, to: string): Prisma.ItemWhereInput {
   };
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const byIdOrSlug = (idOrSlug: string): Prisma.ItemWhereInput =>
-  UUID.test(idOrSlug) ? { id: idOrSlug } : { slug: idOrSlug };
+export const byIdOrSlug = (idOrSlug: string): Prisma.ItemWhereInput =>
+  isUuid(idOrSlug) ? { id: idOrSlug } : { slug: idOrSlug };
 
-const notFound = () => new HttpError(404, "NOT_FOUND", "This item isn't available. It may have been removed.");
+export const itemNotFound = () => new HttpError(404, "NOT_FOUND", "This item isn't available. It may have been removed.");
 
 export const mediaUrl = (key: string) => `${env.mediaBaseUrl}/${key}`;
-const ratingOf = (avg: Prisma.Decimal | null) => (avg === null ? null : avg.toNumber());
-const pricesOf = (item: { price1dPaise: number; price3dPaise: number; price7dPaise: number }): PriceTiers => ({
+export const ratingOf = (avg: Prisma.Decimal | null) => (avg === null ? null : avg.toNumber());
+export const pricesOf = (item: { price1dPaise: number; price3dPaise: number; price7dPaise: number }): PriceTiers => ({
   oneDay: item.price1dPaise,
   threePlus: item.price3dPaise,
   sevenPlus: item.price7dPaise,
@@ -161,7 +161,7 @@ export async function getItem(idOrSlug: string) {
       },
     },
   });
-  if (!item) throw notFound();
+  if (!item) throw itemNotFound();
 
   const [rentals, reviews] = await Promise.all([
     prisma.booking.count({ where: { ownerId: item.owner.id, status: "completed" } }),
@@ -215,7 +215,7 @@ type DateRange = { from: string; to: string };
 /** Booked and blocked days between `from` and `to`, as inclusive ranges for the calendar. */
 export async function getAvailability(idOrSlug: string, window: DateRange) {
   const item = await prisma.item.findFirst({ where: { AND: [visible, byIdOrSlug(idOrSlug)] }, select: { id: true } });
-  if (!item) throw notFound();
+  if (!item) throw itemNotFound();
 
   const [blocks, bookings] = await Promise.all([
     prisma.itemBlock.findMany({
@@ -266,7 +266,7 @@ export async function quoteItem(idOrSlug: string, input: QuoteInput, callerId: s
       lng: true,
     },
   });
-  if (!item) throw notFound();
+  if (!item) throw itemNotFound();
 
   const days = daysBetween(input.from, input.to);
   if (days < item.minDays) {

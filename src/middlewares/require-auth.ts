@@ -19,7 +19,12 @@ async function callerOf(req: Request): Promise<NonNullable<Request["auth"]>> {
   // One query: the session the token belongs to, and its account.
   const session = await prisma.refreshToken.findUnique({
     where: { id: caller.sessionId },
-    select: { userId: true, revokedAt: true, expiresAt: true, user: { select: { role: true, blockedAt: true, deletedAt: true } } },
+    select: {
+      userId: true,
+      revokedAt: true,
+      expiresAt: true,
+      user: { select: { role: true, blockedAt: true, deletedAt: true, emailVerifiedAt: true, phoneVerifiedAt: true } },
+    },
   });
   if (!session || session.userId !== caller.userId || session.user.deletedAt) throw unauthenticated();
   if (session.user.blockedAt) throw new HttpError(403, "ACCOUNT_BLOCKED", "This account is blocked. Contact support to find out why.");
@@ -28,8 +33,14 @@ async function callerOf(req: Request): Promise<NonNullable<Request["auth"]>> {
   if (session.revokedAt || session.expiresAt <= new Date()) {
     throw new HttpError(401, "TOKEN_EXPIRED", "Your session ended. Refresh it or log in again.");
   }
-  // The role comes from the database, not the token, so a role change takes effect at once.
-  return { userId: caller.userId, role: session.user.role };
+  // Role and verification flags come from the database, so changes take effect at once.
+  return {
+    userId: caller.userId,
+    role: session.user.role,
+    sessionId: caller.sessionId,
+    emailVerified: session.user.emailVerifiedAt !== null,
+    phoneVerified: session.user.phoneVerifiedAt !== null,
+  };
 }
 
 const authenticate: RequestHandler = async (req, _res, next) => {
@@ -68,3 +79,32 @@ export function authOf(req: Request): NonNullable<Request["auth"]> {
   if (!req.auth) throw unauthenticated();
   return req.auth;
 }
+
+/**
+ * Which verification checks are enforced before creating listings or reporting items.
+ * Flip `phone: true` once phone OTP verification endpoints are shipped.
+ */
+export const VERIFICATION_REQUIREMENTS: { readonly email: boolean; readonly phone: boolean } = {
+  email: true,
+  phone: false,
+};
+
+/** Requires the caller's role in the database to be `admin`. Mount after `requireAuth`. */
+export const requireAdmin: RequestHandler = (req, _res, next) => {
+  if (authOf(req).role !== "admin") {
+    throw new HttpError(403, "FORBIDDEN", "You don't have permission to do that.");
+  }
+  next();
+};
+
+/** Requires the caller to have verified their email (and phone once enabled). Mount after `requireAuth`. */
+export const requireVerifiedUser: RequestHandler = (req, _res, next) => {
+  const auth = authOf(req);
+  if (VERIFICATION_REQUIREMENTS.email && !auth.emailVerified) {
+    throw new HttpError(403, "EMAIL_NOT_VERIFIED", "Verify your email address first.");
+  }
+  if (VERIFICATION_REQUIREMENTS.phone && !auth.phoneVerified) {
+    throw new HttpError(403, "PHONE_NOT_VERIFIED", "Verify your phone number first.");
+  }
+  next();
+};

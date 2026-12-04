@@ -149,6 +149,7 @@ model User {
   disputesHandled Dispute[]       @relation("resolvedBy")
   messages        Message[]
   notifications   Notification[]
+  itemReports     ItemReport[]
 
   @@map("users")
 }
@@ -294,6 +295,7 @@ model Item {
   blocks   ItemBlock[]
   bookings Booking[]
   reviews  Review[]
+  reports  ItemReport[]
 
   @@index([categoryId, status])
   @@index([ownerId])
@@ -532,4 +534,30 @@ model Notification {
 
   @@index([userId, readAt, createdAt(sort: Desc)])
   @@map("notifications")
+}
+
+enum ReportReason {
+  scam
+  wrong
+  prohibited
+  other
+
+  @@map("report_reason")
+}
+
+/// Renter report on a live listing. One report per reporter per item.
+model ItemReport {
+  id         String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  itemId     String       @map("item_id") @db.Uuid
+  reporterId String       @map("reporter_id") @db.Uuid
+  reason     ReportReason
+  details    String?
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  item     Item @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  reporter User @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, reporterId])
+  @@index([itemId, createdAt(sort: Desc)])
+  @@map("item_reports")
 }

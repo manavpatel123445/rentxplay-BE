@@ -4,6 +4,7 @@ import { env } from "../../config/env.ts";
 import type { UserRole } from "../../generated/prisma/enums.ts";
 import { prisma } from "../../lib/db.ts";
 import { HttpError } from "../../lib/http-error.ts";
+import { isUuid } from "../../lib/validate.ts";
 
 const ISSUER = "rentxplay-api";
 const AUDIENCE = "rentxplay";
@@ -42,7 +43,7 @@ export async function verifyAccessToken(token: string): Promise<AccessClaims> {
     const role = payload["role"];
     const sessionId = payload["sid"];
     if (!payload.sub || !isUserRole(role)) throw new Error("bad claims");
-    if (typeof sessionId !== "string" || !UUID.test(sessionId)) {
+    if (typeof sessionId !== "string" || !isUuid(sessionId)) {
       // Genuine, but issued before access tokens carried their session (no `sid`): ask the client to
       // refresh once, which returns a session-bound token, instead of logging the user out.
       throw new HttpError(401, "TOKEN_EXPIRED", "Your session expired. Refresh it or log in again.");
@@ -56,8 +57,6 @@ export async function verifyAccessToken(token: string): Promise<AccessClaims> {
     throw new HttpError(401, "UNAUTHENTICATED", "Log in to continue.");
   }
 }
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** How random tokens (refresh tokens, emailed links) are stored: SHA-256, never the token itself. */
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");

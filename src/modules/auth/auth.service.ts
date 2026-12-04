@@ -9,7 +9,7 @@ import { sendEmail } from "../../lib/mailer.ts";
 import { WorkQueue } from "../../lib/work-queue.ts";
 import type { EmailTokenPurpose } from "../../generated/prisma/enums.ts";
 import type { LoginInput, ResetPasswordInput, SignupInput } from "./auth.schemas.ts";
-import { linkTo, passwordChangedMessage, resetPasswordMessage, verifyEmailMessage } from "./emails.ts";
+import { googleConnectedMessage, linkTo, passwordChangedMessage, resetPasswordMessage, verifyEmailMessage } from "./emails.ts";
 import type { GoogleIdentity } from "./google.ts";
 import { type DeviceInfo, hashToken, issueRefreshToken, revokeAllSessions, signAccessToken } from "./tokens.ts";
 
@@ -20,6 +20,7 @@ export function toPublicUser(user: User) {
     email: user.email,
     name: user.name,
     phone: user.phone,
+    role: user.role,
     phoneVerified: user.phoneVerifiedAt !== null,
     /** True once we have proof the user owns the email (Google sign-in, or a link we emailed). */
     emailVerified: user.emailVerifiedAt !== null,
@@ -116,6 +117,7 @@ export async function connectGoogle(userId: string, google: GoogleIdentity) {
       where: { id: user.id },
       data: { googleSub: google.sub, ...(google.authoritative && user.emailVerifiedAt === null && { emailVerifiedAt: new Date() }) },
     });
+    runInBackground("google connected email", () => sendEmail(googleConnectedMessage(linked.email)));
     return toPublicUser(linked);
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {

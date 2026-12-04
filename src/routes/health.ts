@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { databaseIsReachable } from "../lib/db.ts";
+import { redisIsReachable } from "../lib/redis.ts";
 
 export const healthRouter = Router();
 
@@ -10,9 +11,14 @@ healthRouter.get("/health", (_req, res) => {
 
 /** Readiness: dependencies are reachable. Load balancers send traffic only when this is 200. */
 healthRouter.get("/health/ready", async (_req, res) => {
-  const database = await databaseIsReachable();
-  res.status(database ? 200 : 503).json({
-    status: database ? "ready" : "not_ready",
-    checks: { database: database ? "ok" : "unreachable" },
+  const [database, redisState] = await Promise.all([databaseIsReachable(), redisIsReachable()]);
+  const redisStatus = redisState === null ? "not_configured" : redisState ? "ok" : "unreachable";
+  const ready = database && redisState !== false;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? "ready" : "not_ready",
+    checks: {
+      database: database ? "ok" : "unreachable",
+      redis: redisStatus,
+    },
   });
 });

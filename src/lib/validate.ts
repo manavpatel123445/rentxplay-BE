@@ -19,3 +19,8 @@ export function parseBody<S extends z.ZodType>(schema: S, input: unknown): z.out
 
 /** Same as parseBody, for `req.query` (every value arrives as a string). */
 export const parseQuery = parseBody;
+
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** True when `value` is a syntactically valid UUID (checked before querying Postgres `uuid` columns). */
+export const isUuid = (value: string): boolean => UUID_RE.test(value);

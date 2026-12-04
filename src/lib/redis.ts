@@ -26,6 +26,25 @@ export function redis(): Redis | undefined {
   return client;
 }
 
+export async function redisIsReachable(): Promise<boolean | null> {
+  const active = redis();
+  if (!active) return null;
+  try {
+    await Promise.race([
+      active.ping(),
+      new Promise<never>((_, reject) => {
+        setTimeout(() => {
+          reject(new Error("Redis ping timeout"));
+        }, 2000);
+      }),
+    ]);
+    return true;
+  } catch (error) {
+    logRedisError(error);
+    return false;
+  }
+}
+
 export async function closeRedis() {
   await client?.quit();
   client = undefined;

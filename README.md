@@ -64,9 +64,12 @@ The API refuses to start with unsafe settings. `NODE_ENV` must be `development`,
 | POST | `/api/v1/auth/google` | `{ idToken }` from Google Sign-In → `201` new / `200` existing, same body as log-in. Only Google-verified emails; needs `GOOGLE_CLIENT_IDS` |
 | POST | `/api/v1/auth/refresh` | Rotates the refresh token (cookie, or `{ refreshToken }` for mobile) → new access token |
 | POST | `/api/v1/auth/logout` | Revokes the refresh token, clears the cookie → `204` |
+| POST | `/api/v1/auth/logout-all` | Revokes all active sessions for the logged-in user → `204` |
 | POST | `/api/v1/auth/google/code` | `{ code, codeVerifier, redirectUri, nonce }` from the website's own Google button (redirect sign-in with PKCE); same answers as `/auth/google`. Needs `GOOGLE_CLIENT_SECRET` |
 | POST | `/api/v1/me/google` | `{ idToken, nonce }`: connect Google to the logged-in account (same email). Needed when Google sign-in answers `409 LINK_REQUIRES_PASSWORD` |
-| GET | `/api/v1/me` | `{ id, email, name, phone, phoneVerified, emailVerified, googleConnected }` (name and phone may be null). Needs `Authorization: Bearer <accessToken>`; blocked accounts get `403`, deleted ones `401` |
+| GET | `/api/v1/me` | `{ id, email, name, phone, role, phoneVerified, emailVerified, googleConnected }` (name and phone may be null). Needs `Authorization: Bearer <accessToken>`; blocked accounts get `403`, deleted ones `401` |
+| GET | `/api/v1/me/sessions` | Active sessions (`{ id, ip, userAgent, createdAt, current }`) |
+| DELETE | `/api/v1/me/sessions/:id` | Revoke one of your active sessions → `204` |
 | POST | `/api/v1/me/email/verification` | Bearer: email a new verification link → `202` |
 | POST | `/api/v1/auth/email/verify` | `{ token }` from the verification email → `{ email, emailVerified: true }` |
 | POST | `/api/v1/auth/password/forgot` | `{ email }` → always `202`; emails a reset link if the account exists (locally: printed in the API console) |
@@ -76,6 +79,18 @@ The API refuses to start with unsafe settings. `NODE_ENV` must be `development`,
 | GET | `/api/v1/items/:idOrSlug` | Item detail with photos, owner's public profile and latest reviews |
 | GET | `/api/v1/items/:idOrSlug/availability` | Booked and blocked date ranges (`from`, `to` optional) |
 | POST | `/api/v1/items/:idOrSlug/quote` | `{ from, to, handover, addressId? }` → price breakdown in paise |
+| POST | `/api/v1/items/:idOrSlug/reports` | Verified user: report a live listing (`scam`, `wrong`, `prohibited`, `other`) |
+| POST | `/api/v1/uploads/item-photos` | Verified user: signed upload targets (Cloudinary `POST` or S3 `PUT`) scoped to `items/<userId>/<uuid>.<ext>` |
+| GET | `/api/v1/me/items` | Owner's listings (including `pending_review` / `rejected`) |
+| POST | `/api/v1/items` | Verified user: create listing (`pending_review`) |
+| PATCH | `/api/v1/items/:id` | Owner: edit listing (sensitive changes reset `live` to `pending_review`) |
+| PUT | `/api/v1/items/:id/photos` | Owner: attach 3–8 uploaded photos (resets `live` to `pending_review`) |
+| POST | `/api/v1/items/:id/pause` · `/resume` | Owner: pause a `live` item or resume a `paused` item |
+| DELETE | `/api/v1/items/:id` | Owner: soft-delete (refused if active bookings exist) |
+| GET / POST / DELETE | `/api/v1/items/:id/blocks` | Owner: list, create, or delete manual blocked date ranges |
+| GET | `/api/v1/admin/items` | Admin: moderation queue (`?status=pending_review`, oldest first) |
+| POST | `/api/v1/admin/items/:id/approve` · `/reject` | Admin: approve (`live`) or reject (`{ reason }`) a listing |
+| POST | `/api/v1/admin/users/:id/block` · `/unblock` | Admin: block (revokes sessions, pauses `live` items, cancels open requests) or unblock a user |
 
 Every `/api/v1` route is rate limited (600 per minute per IP, 100 per minute per logged-in user, tighter on auth, search and quote): see [Rate limits](docs/02-api-design.md#rate-limits). Over a limit → `429 RATE_LIMITED` with `Retry-After`.
 
@@ -92,7 +107,7 @@ src/
   config/env.ts      reads and checks environment variables
   lib/               db client, errors, validation, pricing, dates, geo, pagination
   middlewares/       auth guards, rate limits, 404 and error handling
-  modules/<name>/    feature routes, schemas, services and tests (auth, users, catalogue, items)
+  modules/<name>/    feature routes, schemas, services and tests (auth, users, catalogue, items, uploads, admin)
   routes/            health checks
   types/             Express request typing
 ```

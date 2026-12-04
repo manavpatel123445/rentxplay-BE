@@ -8,7 +8,9 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { z } from "zod";
 import { createApp } from "../../app.ts";
+import { settleBackground } from "../../lib/background.ts";
 import { prisma } from "../../lib/db.ts";
+import { testOutbox } from "../../lib/mailer.ts";
 import { resetRateLimits } from "../../middlewares/rate-limit.ts";
 import { configureWebProxyForTests } from "../../middlewares/web-proxy.ts";
 import { configureGoogleForTests } from "./google.ts";
@@ -34,9 +36,11 @@ beforeAll(async () => {
 
 beforeEach(() => {
   resetRateLimits();
+  testOutbox.length = 0;
 });
 
 afterAll(async () => {
+  await settleBackground();
   await prisma.user.deleteMany({ where: { email: { startsWith: "test-google-" } } });
   await prisma.$disconnect();
 });
@@ -204,6 +208,14 @@ describe("POST /api/v1/auth/google", () => {
       emailVerified: false,
       googleConnected: true,
     });
+    await settleBackground();
+    expect(testOutbox.some((msg) => msg.to === email && /google sign-in was connected/i.test(msg.subject))).toBe(true);
+
+    // Reconnecting the exact same Google account is idempotent and sends no duplicate security alert.
+    testOutbox.length = 0;
+    expect((await connect(await googleToken({ sub, email }))).status).toBe(200);
+    await settleBackground();
+    expect(testOutbox.filter((msg) => msg.to === email)).toHaveLength(0);
 
     const viaGoogle = await signIn(await googleToken({ sub, email }));
     expect([viaGoogle.status, session.parse(viaGoogle.body).user.email]).toEqual([200, email]);

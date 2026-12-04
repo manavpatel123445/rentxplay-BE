@@ -126,6 +126,61 @@ function readResendKey(): string | undefined {
   return key;
 }
 
+export type S3Config = {
+  bucket: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  endpoint?: string | undefined;
+};
+
+export type CloudinaryConfig = {
+  cloudName: string;
+  apiKey: string;
+  apiSecret: string;
+};
+
+/** Optional Cloudinary signed upload config. Partial config fails fast. */
+function readCloudinary(): CloudinaryConfig | undefined {
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim() || undefined;
+  const apiKey = process.env.CLOUDINARY_API_KEY?.trim() || undefined;
+  const apiSecret = process.env.CLOUDINARY_API_SECRET?.trim() || undefined;
+
+  const present = [cloudName, apiKey, apiSecret].filter(Boolean).length;
+  if (present === 0) return undefined;
+  if (!cloudName || !apiKey || !apiSecret) {
+    throw new Error("Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET together.");
+  }
+  return { cloudName, apiKey, apiSecret };
+}
+
+/** Optional S3-compatible object storage for pre-signed photo uploads. Partial config fails fast. */
+function readS3(): S3Config | undefined {
+  const bucket = process.env.S3_BUCKET?.trim() || undefined;
+  const region = process.env.S3_REGION?.trim() || undefined;
+  const accessKeyId = process.env.S3_ACCESS_KEY_ID?.trim() || undefined;
+  const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY || undefined;
+  const endpoint = process.env.S3_ENDPOINT?.trim().replace(/\/+$/, "") || undefined;
+
+  const present = [bucket, region, accessKeyId, secretAccessKey].filter(Boolean).length;
+  if (present === 0 && !endpoint) return undefined;
+  if (!bucket || !region || !accessKeyId || !secretAccessKey) {
+    throw new Error("Set S3_BUCKET, S3_REGION, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY together.");
+  }
+  if (endpoint) {
+    let parsed: URL;
+    try {
+      parsed = new URL(endpoint);
+    } catch {
+      throw new Error(`S3_ENDPOINT must be a valid URL, got "${endpoint}".`);
+    }
+    if (isProduction && parsed.protocol !== "https:") {
+      throw new Error("S3_ENDPOINT must use https:// in production.");
+    }
+  }
+  return { bucket, region, accessKeyId, secretAccessKey, endpoint };
+}
+
 export const env = {
   nodeEnv,
   isProduction,
@@ -208,4 +263,10 @@ export const env = {
   },
   /** Comma-separated list of web origins allowed to call the API. */
   corsOrigins: readOrigins("CORS_ORIGINS", "http://localhost:3000"),
+  /** Signed photo uploads (Cloudinary or S3-compatible). Local dev stub is forbidden in production. */
+  uploads: {
+    cloudinary: readCloudinary(),
+    s3: readS3(),
+    allowLocalStub: !isProduction && process.env.ALLOW_LOCAL_UPLOAD_STUB === "true",
+  },
 } as const;

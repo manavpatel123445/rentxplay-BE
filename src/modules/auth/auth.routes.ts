@@ -5,6 +5,7 @@ import { HttpError } from "../../lib/http-error.ts";
 import { bodyEmail, readCookie } from "../../lib/request.ts";
 import { parseBody } from "../../lib/validate.ts";
 import { ipKey, rateLimit } from "../../middlewares/rate-limit.ts";
+import { authOf, requireAuth } from "../../middlewares/require-auth.ts";
 import { clientIpOf } from "../../middlewares/web-proxy.ts";
 import {
   forgotPasswordSchema,
@@ -18,7 +19,7 @@ import {
 } from "./auth.schemas.ts";
 import { login, type PublicUser, requestPasswordReset, resetPassword, signInWithGoogle, signup, verifyEmail } from "./auth.service.ts";
 import { exchangeGoogleCode, verifyGoogleIdToken } from "./google.ts";
-import { revokeRefreshToken, rotateRefreshToken, signAccessToken } from "./tokens.ts";
+import { revokeAllSessions, revokeRefreshToken, rotateRefreshToken, signAccessToken } from "./tokens.ts";
 
 export const authRouter = Router();
 
@@ -29,7 +30,7 @@ export const REFRESH_COOKIE = "rx_refresh";
  * secure, so local dev still works), SameSite=Lax (not sent on cross-site POSTs).
  * Path is the auth routes under the API's base path (API_BASE_PATH), so the cookie never goes anywhere else.
  */
-const cookieOptions: CookieOptions = {
+export const cookieOptions: CookieOptions = {
   httpOnly: true,
   secure: true,
   sameSite: "lax",
@@ -163,6 +164,13 @@ authRouter.post("/logout", async (req, res) => {
   const token = input.refreshToken ?? readCookie(req, REFRESH_COOKIE);
   if (token) await revokeRefreshToken(token);
   res.clearCookie(REFRESH_COOKIE, cookieOptions);
+  res.status(204).end();
+});
+
+/** Revokes every active session of the logged-in user and clears the refresh cookie if present. */
+authRouter.post("/logout-all", ...requireAuth, async (req, res) => {
+  await revokeAllSessions(authOf(req).userId);
+  if (readCookie(req, REFRESH_COOKIE) !== undefined) res.clearCookie(REFRESH_COOKIE, cookieOptions);
   res.status(204).end();
 });
 

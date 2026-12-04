@@ -21,6 +21,7 @@ const userBody = z.strictObject({
   email: z.string(),
   name: z.string().nullable(),
   phone: z.string().nullable(),
+  role: z.enum(["user", "admin"]),
   phoneVerified: z.boolean(),
   emailVerified: z.boolean(),
   googleConnected: z.boolean(),
@@ -37,7 +38,7 @@ const errorBody = z.strictObject({
 });
 
 const errorOf = (res: request.Response) => errorBody.parse(res.body).error;
-const newEmail = () => `test-${randomUUID().slice(0, 8)}@rentxplay.test`;
+const newEmail = () => `test-auth-${randomUUID().slice(0, 8)}@rentxplay.test`;
 
 async function signUp(email = newEmail(), password = PASSWORD) {
   return request(app).post("/api/v1/auth/signup").send({ email, password });
@@ -73,7 +74,7 @@ beforeEach(() => {
 afterAll(async () => {
   // Sign-ups send their verification email after responding; let that finish first.
   await settleBackground();
-  await prisma.user.deleteMany({ where: { email: { startsWith: "test-", endsWith: "@rentxplay.test" } } });
+  await prisma.user.deleteMany({ where: { email: { startsWith: "test-auth-", endsWith: "@rentxplay.test" } } });
   await prisma.$disconnect();
 });
 
@@ -114,6 +115,23 @@ describe("POST /api/v1/auth/signup", () => {
       code: "EMAIL_TAKEN",
       fields: { email: "An account with this email already exists. Log in instead." },
     });
+  });
+
+  test("ignores mass-assignment fields like role, strikes, kycStatus, and emailVerifiedAt on signup", async () => {
+    const email = newEmail();
+    const res = await request(app).post("/api/v1/auth/signup").send({
+      email,
+      password: PASSWORD,
+      role: "admin",
+      strikes: 99,
+      kycStatus: "verified",
+      emailVerifiedAt: new Date().toISOString(),
+      blockedAt: new Date().toISOString(),
+    });
+    expect(res.status).toBe(201);
+    expect(sessionBody.parse(res.body).user).toMatchObject({ role: "user", emailVerified: false, phoneVerified: false });
+    const row = await prisma.user.findUniqueOrThrow({ where: { email } });
+    expect(row).toMatchObject({ role: "user", strikes: 0, kycStatus: "none", emailVerifiedAt: null, blockedAt: null });
   });
 
   test.each([
@@ -393,6 +411,7 @@ describe("GET /api/v1/me", () => {
       email,
       name: null,
       phone: null,
+      role: "user",
       phoneVerified: false,
       emailVerified: false,
       googleConnected: false,
@@ -470,5 +489,93 @@ describe("GET /api/v1/me", () => {
     const me = () => request(app).get("/api/v1/me").set("Authorization", `Bearer ${accessToken}`);
     for (let i = 0; i < 100; i++) expect((await me()).status).toBe(200);
     expect((await me()).status).toBe(429);
+  });
+});
+
+const sessionsListBody = z.strictObject({
+  data: z.array(
+    z.strictObject({
+      id: z.uuid(),
+      ip: z.string().nullable(),
+      userAgent: z.string().nullable(),
+      createdAt: z.string(),
+      current: z.boolean(),
+    }),
+  ),
+});
+
+describe("session management", () => {
+  test("GET /me/sessions lists active sessions without token hashes and marks the current session", async () => {
+    const email = newEmail();
+    const first = mobileSessionBody.parse((await request(app).post("/api/v1/auth/signup").set("User-Agent", "Phone/1.0").send({ email, password: PASSWORD, client: "mobile" })).body);
+    const second = mobileSessionBody.parse((await request(app).post("/api/v1/auth/login").set("User-Agent", "Web/2.0").send({ email, password: PASSWORD, client: "mobile" })).body);
+
+    const res = await request(app).get("/api/v1/me/sessions").set("Authorization", `Bearer ${second.accessToken}`);
+    expect(res.status).toBe(200);
+    const list = sessionsListBody.parse(res.body).data;
+    expect(list).toHaveLength(2);
+    expect(list.filter((s) => s.current)).toHaveLength(1);
+    expect(list.find((s) => s.current)?.userAgent).toBe("Web/2.0");
+    expect(list.find((s) => !s.current)?.userAgent).toBe("Phone/1.0");
+    expect(JSON.stringify(res.body)).not.toContain("tokenHash");
+
+    // First token stays valid until revoked.
+    expect((await request(app).get("/api/v1/me").set("Authorization", `Bearer ${first.accessToken}`)).status).toBe(200);
+  });
+
+  test("DELETE /me/sessions/:id revokes own session and returns 404 for another user's session", async () => {
+    const emailA = newEmail();
+    const s1 = mobileSessionBody.parse((await request(app).post("/api/v1/auth/signup").send({ email: emailA, password: PASSWORD, client: "mobile" })).body);
+    const s2 = mobileSessionBody.parse((await request(app).post("/api/v1/auth/login").send({ email: emailA, password: PASSWORD, client: "mobile" })).body);
+    const other = mobileSessionBody.parse((await request(app).post("/api/v1/auth/signup").send({ email: newEmail(), password: PASSWORD, client: "mobile" })).body);
+
+    const listA = sessionsListBody.parse((await request(app).get("/api/v1/me/sessions").set("Authorization", `Bearer ${s2.accessToken}`)).body).data;
+    const otherSessionOfA = listA.find((s) => !s.current);
+    expect(otherSessionOfA).toBeDefined();
+
+    // User B cannot revoke User A's session (BOLA / IDOR -> 404).
+    const crossUser = await request(app)
+      .delete(`/api/v1/me/sessions/${otherSessionOfA?.id ?? ""}`)
+      .set("Authorization", `Bearer ${other.accessToken}`);
+    expect(crossUser.status).toBe(404);
+    expect((await request(app).get("/api/v1/me").set("Authorization", `Bearer ${s1.accessToken}`)).status).toBe(200);
+
+    // User A revokes their other session: that access token fails immediately.
+    const revoke = await request(app)
+      .delete(`/api/v1/me/sessions/${otherSessionOfA?.id ?? ""}`)
+      .set("Authorization", `Bearer ${s2.accessToken}`);
+    expect(revoke.status).toBe(204);
+    expect((await request(app).get("/api/v1/me").set("Authorization", `Bearer ${s1.accessToken}`)).status).toBe(401);
+    // Still-active session keeps working.
+    expect((await request(app).get("/api/v1/me").set("Authorization", `Bearer ${s2.accessToken}`)).status).toBe(200);
+    // Revoking again returns 404.
+    expect(
+      (await request(app).delete(`/api/v1/me/sessions/${otherSessionOfA?.id ?? ""}`).set("Authorization", `Bearer ${s2.accessToken}`)).status,
+    ).toBe(404);
+  });
+
+  test("POST /auth/logout-all revokes every session and clears rx_refresh cookie when sent", async () => {
+    const email = newEmail();
+    const webSignup = await signUp(email);
+    const webSession = sessionBody.parse(webSignup.body);
+    const webCookie = refreshCookie(webSignup);
+    const mobileSession = mobileSessionBody.parse(
+      (await request(app).post("/api/v1/auth/login").send({ email, password: PASSWORD, client: "mobile" })).body,
+    );
+
+    const out = await request(app)
+      .post("/api/v1/auth/logout-all")
+      .set("Authorization", `Bearer ${webSession.accessToken}`)
+      .set("Cookie", webCookie);
+    expect(out.status).toBe(204);
+    expect(refreshSetCookie(out)).toMatch(/^rx_refresh=;/);
+
+    // Both web and mobile access tokens and refresh tokens are invalidated immediately.
+    expect([
+      (await request(app).get("/api/v1/me").set("Authorization", `Bearer ${webSession.accessToken}`)).status,
+      (await request(app).get("/api/v1/me").set("Authorization", `Bearer ${mobileSession.accessToken}`)).status,
+      (await request(app).post("/api/v1/auth/refresh").set("Cookie", webCookie)).status,
+      (await request(app).post("/api/v1/auth/refresh").send({ refreshToken: mobileSession.refreshToken })).status,
+    ]).toEqual([401, 401, 401, 401]);
   });
 });

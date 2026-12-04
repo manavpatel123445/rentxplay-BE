@@ -1,0 +1,188 @@
+import type { Prisma } from "../../generated/prisma/client.ts";
+import { runInBackground } from "../../lib/background.ts";
+import { prisma } from "../../lib/db.ts";
+import { HttpError } from "../../lib/http-error.ts";
+import { sendEmail } from "../../lib/mailer.ts";
+import { decodeCursor, encodeCursor } from "../../lib/pagination.ts";
+import { isUuid } from "../../lib/validate.ts";
+import { itemNotFound } from "../items/items.service.ts";
+import { listingBaseSelect, toListingBase } from "../items/owner-items.service.ts";
+import type { AdminItemsQuery } from "./admin.schemas.ts";
+import { itemApprovedMessage, itemRejectedMessage } from "./emails.ts";
+
+const userNotFound = () => new HttpError(404, "NOT_FOUND", "User not found.");
+
+const adminItemSelect = {
+  ...listingBaseSelect,
+  owner: {
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      phone: true,
+      area: true,
+      kycStatus: true,
+      strikes: true,
+      blockedAt: true,
+      deletedAt: true,
+    },
+  },
+  _count: { select: { reports: true } },
+} satisfies Prisma.ItemSelect;
+
+type AdminItemRow = Prisma.ItemGetPayload<{ select: typeof adminItemSelect }>;
+
+function toAdminItem(item: AdminItemRow) {
+  return {
+    ...toListingBase(item),
+    reportCount: item._count.reports,
+    owner: {
+      id: item.owner.id,
+      email: item.owner.email,
+      name: item.owner.name,
+      phone: item.owner.phone,
+      area: item.owner.area,
+      kycStatus: item.owner.kycStatus,
+      strikes: item.owner.strikes,
+      blocked: item.owner.blockedAt !== null,
+      deleted: item.owner.deletedAt !== null,
+    },
+  };
+}
+
+async function lockActiveItem<T extends Prisma.ItemSelect>(tx: Prisma.TransactionClient, id: string, select: T) {
+  await tx.$queryRaw`SELECT 1 FROM items WHERE id = ${id}::uuid FOR UPDATE`;
+  const item = await tx.item.findFirst({ where: { id, deletedAt: null }, select });
+  if (!item) throw itemNotFound();
+  return item;
+}
+
+async function lockActiveUser<T extends Prisma.UserSelect>(tx: Prisma.TransactionClient, id: string, select: T) {
+  await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${id}::uuid FOR UPDATE`;
+  const user = await tx.user.findFirst({ where: { id, deletedAt: null }, select });
+  if (!user) throw userNotFound();
+  return user;
+}
+
+export async function listAdminItems(query: AdminItemsQuery) {
+  const offset = decodeCursor(query.cursor);
+  const rows = await prisma.item.findMany({
+    where: { status: query.status, deletedAt: null },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    skip: offset,
+    take: query.limit + 1,
+    select: adminItemSelect,
+  });
+
+  const page = rows.slice(0, query.limit);
+  return {
+    data: page.map(toAdminItem),
+    nextCursor: rows.length > query.limit ? encodeCursor(offset + query.limit) : null,
+  };
+}
+
+export async function approveItem(id: string) {
+  if (!isUuid(id)) throw itemNotFound();
+  const updated = await prisma.$transaction(async (tx) => {
+    const item = await lockActiveItem(tx, id, {
+      status: true,
+      owner: { select: { blockedAt: true, deletedAt: true } },
+    });
+    if (item.status !== "pending_review" && item.status !== "rejected") {
+      throw new HttpError(409, "INVALID_TRANSITION", "Only a pending or rejected listing can be approved.");
+    }
+    if (item.owner.blockedAt || item.owner.deletedAt) {
+      throw new HttpError(409, "INVALID_TRANSITION", "Cannot approve a listing whose owner is blocked or deleted.");
+    }
+    return tx.item.update({
+      where: { id },
+      data: { status: "live", rejectionReason: null },
+      select: adminItemSelect,
+    });
+  });
+
+  runInBackground("item approved email", () =>
+    sendEmail(itemApprovedMessage(updated.owner.email, updated.title, updated.slug)),
+  );
+  return toAdminItem(updated);
+}
+
+export async function rejectItem(id: string, reason: string) {
+  if (!isUuid(id)) throw itemNotFound();
+  const updated = await prisma.$transaction(async (tx) => {
+    const item = await lockActiveItem(tx, id, { status: true });
+    if (item.status !== "pending_review" && item.status !== "live" && item.status !== "paused") {
+      throw new HttpError(409, "INVALID_TRANSITION", "This listing cannot be rejected from its current status.");
+    }
+    return tx.item.update({
+      where: { id },
+      data: { status: "rejected", rejectionReason: reason },
+      select: adminItemSelect,
+    });
+  });
+
+  runInBackground("item rejected email", () =>
+    sendEmail(itemRejectedMessage(updated.owner.email, updated.title, reason)),
+  );
+  return toAdminItem(updated);
+}
+
+export async function blockUser(targetUserId: string, adminUserId: string) {
+  if (!isUuid(targetUserId)) throw userNotFound();
+  if (targetUserId === adminUserId) {
+    throw new HttpError(409, "CANNOT_BLOCK_SELF", "You can't block your own account.");
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const user = await lockActiveUser(tx, targetUserId, { id: true, blockedAt: true });
+
+    const now = user.blockedAt ?? new Date();
+    const cancelAt = new Date();
+    const saved = await tx.user.update({ where: { id: user.id }, data: { blockedAt: now }, select: { id: true, blockedAt: true } });
+    const paused = await tx.item.updateMany({ where: { ownerId: user.id, status: "live", deletedAt: null }, data: { status: "paused" } });
+    const openRequests = await tx.booking.findMany({
+      where: { status: "requested", OR: [{ renterId: user.id }, { ownerId: user.id }] },
+      select: { id: true },
+    });
+    if (openRequests.length > 0) {
+      const ids = openRequests.map((booking) => booking.id);
+      const reason = "Account blocked by admin";
+      await tx.booking.updateMany({
+        where: { id: { in: ids } },
+        data: { status: "cancelled", cancelledAt: cancelAt, cancelledBy: adminUserId, cancelReason: reason },
+      });
+      await tx.bookingEvent.createMany({
+        data: ids.map((bookingId) => ({
+          bookingId,
+          actorId: adminUserId,
+          fromStatus: "requested",
+          toStatus: "cancelled",
+          note: reason,
+        })),
+      });
+    }
+    await tx.refreshToken.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: cancelAt } });
+
+    return {
+      id: saved.id,
+      blocked: true,
+      blockedAt: saved.blockedAt?.toISOString() ?? now.toISOString(),
+      pausedItems: paused.count,
+      cancelledBookings: openRequests.length,
+    };
+  });
+}
+
+export async function unblockUser(targetUserId: string) {
+  if (!isUuid(targetUserId)) throw userNotFound();
+  return prisma.$transaction(async (tx) => {
+    const user = await lockActiveUser(tx, targetUserId, { id: true });
+
+    const saved = await tx.user.update({
+      where: { id: user.id },
+      data: { blockedAt: null },
+      select: { id: true, blockedAt: true },
+    });
+    return { id: saved.id, blocked: false, blockedAt: null };
+  });
+}

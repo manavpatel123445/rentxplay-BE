@@ -186,7 +186,7 @@
                   "  pm.response.to.have.status(201);",
                   "  const body = pm.response.json();",
                   "  pm.expect(body.user.email).to.eql(pm.collectionVariables.get(\"runEmail\"));",
-                  "  pm.expect(body.user).to.include({ name: null, phone: null, phoneVerified: false, emailVerified: false, googleConnected: false });",
+                  "  pm.expect(body.user).to.include({ name: null, phone: null, role: \"user\", phoneVerified: false, emailVerified: false, googleConnected: false });",
                   "  pm.expect(body.accessToken).to.be.a(\"string\");",
                   "  pm.expect(body).to.not.have.property(\"refreshToken\");",
                   "  pm.collectionVariables.set(\"accessToken\", body.accessToken);",

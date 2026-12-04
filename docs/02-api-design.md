@@ -158,7 +158,10 @@ Passwords are hashed with native bcrypt (`@node-rs/bcrypt`, cost 12) on libuv's 
 
 | Method | Path | Auth | Purpose | Status |
 | --- | --- | --- | --- | --- |
-| GET | `/me` | Bearer | `{ id, email, name: string \| null, phone: string \| null, phoneVerified: boolean, emailVerified: boolean, googleConnected: boolean }` | Built |
+| GET | `/me` | Bearer | `{ id, email, name: string \| null, phone: string \| null, role: "user" \| "admin", phoneVerified: boolean, emailVerified: boolean, googleConnected: boolean }` | Built |
+| GET | `/me/sessions` | Bearer | List active sessions `{ id, ip, userAgent, createdAt, current }` | Built |
+| DELETE | `/me/sessions/:id` | Bearer | Revoke one session owned by the caller → `204` | Built |
+| POST | `/auth/logout-all` | Bearer | Revoke all active sessions of the caller → `204` | Built |
 | POST | `/me/email/verification` | Bearer | Send a new verification link (the old one stops working) → `202` | Built |
 | PATCH | `/me` | Bearer | `{ name }` (2–60 characters); later area, avatar | Later |
 | POST | `/me/phone` | Bearer | `{ phone }` (10-digit Indian mobile) → sends a 6-digit OTP | Later |
@@ -234,18 +237,19 @@ Search result item (the shape the web `ItemCard` needs):
 
 Errors: `409 DATES_TAKEN`, `422 BELOW_MIN_DAYS` / `ABOVE_MAX_DAYS`, `422 OUTSIDE_DELIVERY_RADIUS`, `422 DELIVERY_NOT_OFFERED`.
 
-### Owner's listings
+### Owner's listings (built)
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| GET | `/me/items` | Bearer | Your listings with status |
-| POST | `/items` | Bearer | Create a listing (MVP: `live` at once; P2: `pending_review`) |
-| PATCH | `/items/:id` | Owner | Edit. Price changes never affect existing bookings |
-| POST | `/items/:id/pause` · `/resume` | Owner | Hide or show without deleting |
+| GET | `/me/items` | Bearer | Your listings with `status` and `rejectionReason` |
+| POST | `/items` | Bearer + verified email | Create a listing (starts `pending_review`) |
+| PATCH | `/items/:id` | Owner | Edit; sensitive edits reset `live`/`paused`/`rejected` to `pending_review` |
+| POST | `/items/:id/pause` · `/resume` | Owner | Pause a `live` listing or resume a `paused` listing |
 | DELETE | `/items/:id` | Owner | Soft delete; refused with `409 HAS_ACTIVE_BOOKINGS` if any are active |
-| POST | `/uploads/item-photos` | Bearer | Get pre-signed S3 PUT URLs: `{ "count": 3, "contentTypes": ["image/jpeg", …] }` → `[{ "uploadUrl", "s3Key" }]` |
-| PUT | `/items/:id/photos` | Owner | Set photos and order from uploaded `s3Key`s (3–8) |
+| POST | `/uploads/item-photos` | Bearer + verified email | Get pre-signed S3 PUT URLs (`image/jpeg`, `image/png`, `image/webp`, max 5 MB, scoped `items/<userId>/<uuid>.<ext>`) |
+| PUT | `/items/:id/photos` | Owner | Set photos and order from uploaded `s3Key`s (3–8); resets `live`/`paused`/`rejected` to `pending_review` |
 | GET | `/items/:id/blocks` · POST · DELETE `/:blockId` | Owner | Block or unblock dates (FR-08) |
+| POST | `/items/:idOrSlug/reports` | Bearer + verified email | Report a live listing (`scam`, `wrong`, `prohibited`, `other`) |
 
 Create request body: `title`, `categoryId`, `description`, `inTheBox[]`, `condition`, `specs` (checked against the category's `specSchema`), `pricesPaise { oneDay, threePlus, sevenPlus }`, `depositPaise`, `delivery { feePaise, radiusKm } | null`, `minDays`, `maxDays`, `area`, `location { lat, lng }`, `pickupInstructions`.
 
