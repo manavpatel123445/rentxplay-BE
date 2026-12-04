@@ -95,10 +95,11 @@ function readOrigins(name: string, fallback: string): string[] {
  * Where every API route lives (default /api/v1). One or more path segments, e.g. /api/v1 or /v2;
  * a trailing slash is dropped. The website's API_URL and the apps must use the same path.
  */
-function readBasePath(): string {
-  const raw = process.env.API_BASE_PATH?.trim() || "/api/v1";
+export function parseApiBasePath(rawValue: string | undefined): string {
+  const raw = rawValue?.trim() || "/api/v1";
   const path = raw.replace(/\/+$/, "");
-  if (!/^(\/[A-Za-z0-9._-]+)+$/.test(path)) {
+  // "." and ".." segments are rewritten by browsers and proxies, so routes would never match.
+  if (!/^(\/[A-Za-z0-9._-]+)+$/.test(path) || path.split("/").some((segment) => segment === "." || segment === "..")) {
     throw new Error(`API_BASE_PATH must be a path like /api/v1, got "${raw}".`);
   }
   return path;
@@ -130,7 +131,7 @@ export const env = {
   isProduction,
   port: readInt("PORT", process.env.PORT, 4000, 1, 65_535),
   /** Prefix of every API route; /health stays at the root for load balancers. */
-  apiBasePath: readBasePath(),
+  apiBasePath: parseApiBasePath(process.env.API_BASE_PATH),
   /** Pooled connection the app uses (on Supabase: port 6543). */
   databaseUrl: required("DATABASE_URL"),
   /**

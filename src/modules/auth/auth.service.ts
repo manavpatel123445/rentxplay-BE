@@ -23,6 +23,8 @@ export function toPublicUser(user: User) {
     phoneVerified: user.phoneVerifiedAt !== null,
     /** True once we have proof the user owns the email (Google sign-in, or a link we emailed). */
     emailVerified: user.emailVerifiedAt !== null,
+    /** True when a Google account is linked, regardless of how this session signed in. */
+    googleConnected: user.googleSub !== null,
   };
 }
 
@@ -161,6 +163,7 @@ export async function signInWithGoogle(google: GoogleIdentity, device: DeviceInf
         409,
         "LINK_REQUIRES_PASSWORD",
         "There's already an account with this email. Log in with your password, then connect Google from your account page.",
+        { email: google.email },
       );
     }
     const unverified = existing.emailVerifiedAt === null;
@@ -200,12 +203,14 @@ const invalidLink = () => new HttpError(400, "INVALID_LINK", "This link has expi
  */
 async function issueLinkToken(user: Pick<User, "id" | "email">, purpose: EmailTokenPurpose): Promise<string> {
   const token = randomBytes(32).toString("base64url");
-  await prisma.$transaction([
-    prisma.emailToken.deleteMany({ where: { userId: user.id, purpose } }),
-    prisma.emailToken.create({
+  await prisma.$transaction(async (tx) => {
+    // Lock the user row: two requests at once take turns, so the second one deletes the first's link.
+    await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${user.id}::uuid FOR UPDATE`;
+    await tx.emailToken.deleteMany({ where: { userId: user.id, purpose } });
+    await tx.emailToken.create({
       data: { userId: user.id, purpose, email: user.email, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + LINK_TTL_MS[purpose]) },
-    }),
-  ]);
+    });
+  });
   return token;
 }
 

@@ -60,10 +60,13 @@ function googleToken(
 const signIn = (idToken: string, client?: "mobile") => request(app).post("/api/v1/auth/google").send({ idToken, ...(client && { client }) });
 const session = z.object({
   passwordRemoved: z.boolean(),
-  user: z.object({ id: z.uuid(), email: z.string(), emailVerified: z.boolean(), name: z.string().nullable() }),
+  user: z.object({ id: z.uuid(), email: z.string(), emailVerified: z.boolean(), googleConnected: z.boolean(), name: z.string().nullable() }),
   accessToken: z.string(),
 });
-const errorCode = (res: request.Response) => z.object({ error: z.object({ code: z.string() }) }).parse(res.body).error.code;
+const errorBody = z.object({
+  error: z.object({ code: z.string(), fields: z.record(z.string(), z.string()).optional() }),
+});
+const errorCode = (res: request.Response) => errorBody.parse(res.body).error.code;
 
 describe("POST /api/v1/auth/google", () => {
   test("a new Google user gets a verified account without a password; the next sign-in is the same account", async () => {
@@ -73,7 +76,7 @@ describe("POST /api/v1/auth/google", () => {
     expect(first.status).toBe(201);
     const created = session.parse(first.body);
     expect(created.passwordRemoved).toBe(false);
-    expect(created.user).toMatchObject({ email, emailVerified: true, name: "Riya P." });
+    expect(created.user).toMatchObject({ email, emailVerified: true, googleConnected: true, name: "Riya P." });
 
     const again = await signIn(await googleToken({ sub, email }));
     expect(again.status).toBe(200);
@@ -173,6 +176,7 @@ describe("POST /api/v1/auth/google", () => {
     expect((await request(app).post("/api/v1/auth/signup").send({ email, password: "rentit2026" })).status).toBe(201);
     const res = await signIn(await googleToken({ sub: `google-${run}-newowner`, email }));
     expect([res.status, errorCode(res)]).toEqual([409, "LINK_REQUIRES_PASSWORD"]);
+    expect(errorBody.parse(res.body).error.fields).toEqual({ email });
 
     const account = await prisma.user.findUnique({ where: { email }, select: { googleSub: true, passwordHash: true } });
     expect(account).toMatchObject({ googleSub: null });
@@ -195,12 +199,18 @@ describe("POST /api/v1/auth/google", () => {
     const ok = await connect(await googleToken({ sub, email }));
     expect(ok.status).toBe(200);
     // Not a Gmail/Workspace address: Google's word doesn't verify the email, and the password stays.
-    expect(z.object({ email: z.string(), emailVerified: z.boolean() }).parse(ok.body)).toMatchObject({ email, emailVerified: false });
+    expect(z.object({ email: z.string(), emailVerified: z.boolean(), googleConnected: z.boolean() }).parse(ok.body)).toMatchObject({
+      email,
+      emailVerified: false,
+      googleConnected: true,
+    });
 
     const viaGoogle = await signIn(await googleToken({ sub, email }));
     expect([viaGoogle.status, session.parse(viaGoogle.body).user.email]).toEqual([200, email]);
     resetRateLimits();
-    expect((await request(app).post("/api/v1/auth/login").send({ email, password: "rentit2026" })).status).toBe(200);
+    const viaPassword = await request(app).post("/api/v1/auth/login").send({ email, password: "rentit2026" });
+    expect(viaPassword.status).toBe(200);
+    expect(z.object({ user: z.object({ googleConnected: z.boolean() }) }).parse(viaPassword.body).user.googleConnected).toBe(true);
 
     // A second, different Google account can't be connected on top.
     const second = await connect(await googleToken({ sub: `google-${run}-connect-2`, email }));
@@ -357,6 +367,7 @@ describe("POST /api/v1/auth/google/code (the website's redirect sign-in)", () =>
     await googleAnswers({ email, nonce });
     const res = await exchange({ code: "c", codeVerifier: VERIFIER, redirectUri: REDIRECT, nonce });
     expect([res.status, errorCode(res)]).toEqual([409, "LINK_REQUIRES_PASSWORD"]);
+    expect(errorBody.parse(res.body).error.fields).toEqual({ email });
   });
 
   test("connects Google to the logged-in account with POST /me/google/code", async () => {
@@ -370,6 +381,7 @@ describe("POST /api/v1/auth/google/code (the website's redirect sign-in)", () =>
       .set("Authorization", `Bearer ${accessToken}`)
       .send({ code: "c", codeVerifier: VERIFIER, redirectUri: REDIRECT, nonce });
     expect(res.status).toBe(200);
+    expect(z.object({ googleConnected: z.boolean() }).parse(res.body).googleConnected).toBe(true);
     expect(await prisma.user.findUnique({ where: { email }, select: { googleSub: true } })).not.toMatchObject({ googleSub: null });
   });
 

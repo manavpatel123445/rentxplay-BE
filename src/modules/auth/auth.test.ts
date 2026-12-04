@@ -23,6 +23,7 @@ const userBody = z.strictObject({
   phone: z.string().nullable(),
   phoneVerified: z.boolean(),
   emailVerified: z.boolean(),
+  googleConnected: z.boolean(),
 });
 const sessionBody = z.strictObject({ user: userBody, accessToken: z.string().min(20) });
 const mobileSessionBody = sessionBody.extend({ refreshToken: z.string().min(20) });
@@ -387,7 +388,20 @@ describe("GET /api/v1/me", () => {
 
     const res = await request(app).get("/api/v1/me").set("Authorization", `Bearer ${accessToken}`);
     expect(res.status).toBe(200);
-    expect(userBody.parse(res.body)).toEqual({ id: user.id, email, name: null, phone: null, phoneVerified: false, emailVerified: false });
+    expect(userBody.parse(res.body)).toEqual({
+      id: user.id,
+      email,
+      name: null,
+      phone: null,
+      phoneVerified: false,
+      emailVerified: false,
+      googleConnected: false,
+    });
+  });
+
+  test("database connections run in UTC so JS dates match SQL now()", async () => {
+    const rows = await prisma.$queryRaw<{ TimeZone: string }[]>`SHOW TIME ZONE`;
+    expect(rows[0]?.TimeZone).toBe("UTC");
   });
 
   test("401 UNAUTHENTICATED without a token or with a forged one", async () => {

@@ -30,9 +30,13 @@ export const verifyEmailMessage = (to: string, url: string) =>
   email(
     to,
     `Confirm your email for ${APP}`,
-    [`Confirm that this is your email address to finish setting up your ${APP} account.`, "The link works once and expires in 24 hours."],
-    { label: "Confirm email", url },
-    `If you didn't create a ${APP} account, ignore this email.`,
+    [
+      `Someone created a ${APP} account with this email address. If it was you, confirm it to finish setting up your account.`,
+      "Only confirm if you created the account yourself: confirming tells us the account and its password are yours.",
+      "The link works once and expires in 24 hours.",
+    ],
+    { label: "Yes, I created it", url },
+    `If you didn't create a ${APP} account, don't press the button. Ignore this email, or reset the password to take the account over.`,
   );
 
 /** `hasPassword: false`: a Google-only account, which this link lets set a first password. */

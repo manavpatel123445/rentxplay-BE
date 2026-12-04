@@ -128,6 +128,28 @@ describe("email verification", () => {
     expect(done.status).toBe(409);
     expect(errorCode(done)).toBe("EMAIL_ALREADY_VERIFIED");
   });
+
+  test("parallel resends keep at most one active verification token", async () => {
+    const { email, accessToken } = await signUp();
+    await settleBackground();
+    testOutbox.length = 0;
+
+    const resend = () => request(app).post("/api/v1/me/email/verification").set("Authorization", `Bearer ${accessToken}`);
+    const [a, b] = await Promise.all([resend(), resend()]);
+    expect([a.status, b.status]).toEqual([202, 202]);
+
+    const user = await prisma.user.findUniqueOrThrow({ where: { email }, select: { id: true } });
+    expect(await prisma.emailToken.count({ where: { userId: user.id, purpose: "verify_email" } })).toBe(1);
+
+    // Exactly one of the two emailed links survived; the loser was deleted before the winner committed.
+    const tokens = await Promise.all(
+      testOutbox.map((msg) => {
+        const match = msg.text.match(new RegExp(`${env.email.webAppUrl}/verify-email\\?token=([A-Za-z0-9_-]{43})`));
+        return verify(match?.[1] ?? "");
+      }),
+    );
+    expect(tokens.map((r) => r.status).sort()).toEqual([200, 400]);
+  });
 });
 
 describe("forgotten password", () => {

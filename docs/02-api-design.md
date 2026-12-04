@@ -104,7 +104,7 @@ Accounts are linked by Google's stable user id (`users.google_sub`), not by emai
 | Google id already linked | Signed in |
 | No account with this email | New account: no password, `emailVerified: true`, name from Google |
 | A password account with this email exists, and Google is authoritative for the address (it is `@gmail.com`, or the token has `hd`, a Google Workspace domain) | Linked and marked verified. Because nobody had proven that account's email, its password is removed and every session on it ends: whoever pre-registered the address can't keep a way in ("pre-account hijacking"). From then on it signs in with Google (password reset will be able to add a password back) |
-| A password account with this email exists, and Google is **not** authoritative (any other address) | `409 LINK_REQUIRES_PASSWORD`: not linked, nothing changes. Google warns `email_verified` "may be true even if ownership changed" for such addresses (an expired domain bought by someone else, a recycled mailbox), so the person logs in with the password and connects Google with `POST /me/google` |
+| A password account with this email exists, and Google is **not** authoritative (any other address) | `409 LINK_REQUIRES_PASSWORD` (with `fields.email`): not linked, nothing changes. Google warns `email_verified` "may be true even if ownership changed" for such addresses (an expired domain bought by someone else, a recycled mailbox), so the person logs in with the password and connects Google with `POST /me/google` |
 | Email already linked to a different Google id | `409 GOOGLE_ACCOUNT_MISMATCH` |
 | Blocked / deleted | `403 ACCOUNT_BLOCKED` / `401` |
 
@@ -120,7 +120,7 @@ The redirect URI (`http://localhost:3000/auth/google/callback` locally) must be 
 
 Not configured (`GOOGLE_CLIENT_IDS` empty) → `503 GOOGLE_SIGNIN_UNAVAILABLE`. The response adds `passwordRemoved: true` when an existing account was just linked and its unverified password removed, so the client can say "Your account now signs in with Google".
 
-**Nonce.** `{ "idToken", "nonce" }`: the client creates a fresh random nonce (16–128 characters) for each sign-in, passes it to Google Sign-In, and sends it here; the token's `nonce` claim must match, so a token taken from one sign-in can't be replayed in another (`401 INVALID_GOOGLE_TOKEN`). Required for requests from the website server, optional for the mobile apps. Bad tokens: 20 per 15 minutes per IP. `GET /me` and every session body include `emailVerified`.
+**Nonce.** `{ "idToken", "nonce" }`: the client creates a fresh random nonce (16–128 characters) for each sign-in, passes it to Google Sign-In, and sends it here; the token's `nonce` claim must match, so a token taken from one sign-in can't be replayed in another (`401 INVALID_GOOGLE_TOKEN`). Required for requests from the website server, optional for the mobile apps. Bad tokens: 20 per 15 minutes per IP. `GET /me` and every session body include `emailVerified` and `googleConnected`.
 
 ### Emailed links: verify email, reset password
 
@@ -158,7 +158,7 @@ Passwords are hashed with native bcrypt (`@node-rs/bcrypt`, cost 12) on libuv's 
 
 | Method | Path | Auth | Purpose | Status |
 | --- | --- | --- | --- | --- |
-| GET | `/me` | Bearer | `{ id, email, name: string \| null, phone: string \| null, phoneVerified: boolean, emailVerified: boolean }` | Built |
+| GET | `/me` | Bearer | `{ id, email, name: string \| null, phone: string \| null, phoneVerified: boolean, emailVerified: boolean, googleConnected: boolean }` | Built |
 | POST | `/me/email/verification` | Bearer | Send a new verification link (the old one stops working) → `202` | Built |
 | PATCH | `/me` | Bearer | `{ name }` (2–60 characters); later area, avatar | Later |
 | POST | `/me/phone` | Bearer | `{ phone }` (10-digit Indian mobile) → sends a 6-digit OTP | Later |

@@ -24,6 +24,9 @@ function smtp(server: NonNullable<typeof env.email.smtp>): Transport {
     host: server.host,
     port: server.port,
     secure: server.port === 465,
+    // Other ports start in plain text and upgrade with STARTTLS: insist on it, so a server (or anyone
+    // in between) that doesn't offer it can't get the password in clear. Local catchers have no TLS.
+    requireTLS: server.port !== 465 && !["localhost", "127.0.0.1", "::1"].includes(server.host.toLowerCase()),
     ...(server.user && { auth: { user: server.user, pass: server.pass } }),
     connectionTimeout: 10_000,
     greetingTimeout: 10_000,

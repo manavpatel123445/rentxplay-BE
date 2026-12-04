@@ -66,7 +66,7 @@ The API refuses to start with unsafe settings. `NODE_ENV` must be `development`,
 | POST | `/api/v1/auth/logout` | Revokes the refresh token, clears the cookie → `204` |
 | POST | `/api/v1/auth/google/code` | `{ code, codeVerifier, redirectUri, nonce }` from the website's own Google button (redirect sign-in with PKCE); same answers as `/auth/google`. Needs `GOOGLE_CLIENT_SECRET` |
 | POST | `/api/v1/me/google` | `{ idToken, nonce }`: connect Google to the logged-in account (same email). Needed when Google sign-in answers `409 LINK_REQUIRES_PASSWORD` |
-| GET | `/api/v1/me` | `{ id, email, name, phone, phoneVerified, emailVerified }` (name and phone may be null). Needs `Authorization: Bearer <accessToken>`; blocked accounts get `403`, deleted ones `401` |
+| GET | `/api/v1/me` | `{ id, email, name, phone, phoneVerified, emailVerified, googleConnected }` (name and phone may be null). Needs `Authorization: Bearer <accessToken>`; blocked accounts get `403`, deleted ones `401` |
 | POST | `/api/v1/me/email/verification` | Bearer: email a new verification link → `202` |
 | POST | `/api/v1/auth/email/verify` | `{ token }` from the verification email → `{ email, emailVerified: true }` |
 | POST | `/api/v1/auth/password/forgot` | `{ email }` → always `202`; emails a reset link if the account exists (locally: printed in the API console) |
