@@ -51,11 +51,25 @@ const client = z.enum(["web", "mobile"]).default("web");
 
 export const signupSchema = z.object({ email, password: newPassword, client });
 
+/** Sign-up and reset never accept more, so a longer one can't be anyone's password. */
+const tooLong = (value: string) => new TextEncoder().encode(value).length > PASSWORD_MAX;
+
 export const loginSchema = z.object({
   email,
-  password: z.string({ error: "Enter your password." }).min(1, "Enter your password."),
+  password: z
+    .string({ error: "Enter your password." })
+    .min(1, "Enter your password.")
+    // Refused before any lookup, with the wrong-password wording, so it says nothing about the account.
+    .refine((value) => !tooLong(value), "That email and password don't match."),
   client,
 });
+
+/** The password chosen at sign-up, typed again with the emailed link. */
+export const NOT_THE_SIGNUP_PASSWORD = "That isn't the password you chose when you signed up.";
+const signupPassword = z
+  .string({ error: "Enter the password you chose." })
+  .min(1, "Enter the password you chose.")
+  .refine((value) => !tooLong(value), NOT_THE_SIGNUP_PASSWORD);
 
 export const refreshSchema = z.object({
   /** Mobile clients send it here; web clients use the cookie. */
@@ -93,9 +107,12 @@ const LINK_MESSAGE = "This link is incomplete. Open it again from the email.";
 const linkToken = z.string({ error: LINK_MESSAGE }).regex(/^[A-Za-z0-9_-]{43}$/, LINK_MESSAGE);
 
 export const verifyEmailSchema = z.object({ token: linkToken });
+/** POST /auth/signup/confirm: the link's token and the password chosen at sign-up. */
+export const confirmSignupSchema = z.object({ token: linkToken, password: signupPassword, client });
 export const forgotPasswordSchema = z.object({ email });
 export const resetPasswordSchema = z.object({ token: linkToken, password: newPassword });
 
 export type SignupInput = z.output<typeof signupSchema>;
 export type LoginInput = z.output<typeof loginSchema>;
 export type ResetPasswordInput = z.output<typeof resetPasswordSchema>;
+export type ConfirmSignupInput = z.output<typeof confirmSignupSchema>;

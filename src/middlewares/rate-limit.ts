@@ -27,16 +27,20 @@ export type RateLimitOptions = {
   count?: "all" | "failures";
   /** Tests only: defaults to Redis when configured, else memory. */
   store?: LimitStore;
+  /** Tests only: where to count while `store` fails. Defaults to this process's memory. */
+  fallbackStore?: LimitStore;
 };
 
 /**
  * Fixed-window rate limit. Over the limit: 429 RATE_LIMITED with a Retry-After header (seconds).
- * If the store is unreachable (Redis down) the request goes through and the error is logged:
- * an outage of the counter store shouldn't take the whole API down with it.
+ * If the store is unreachable (Redis down) the error is logged and this instance counts in its own
+ * memory until Redis answers again: the API stays up, and the limits (login guessing above all)
+ * still hold, per instance, instead of switching off.
  */
 export function rateLimit(options: RateLimitOptions): RequestHandler {
   const countFailuresOnly = options.count === "failures";
   const store = options.store ?? defaultStore;
+  const fallbackStore = options.fallbackStore ?? memoryStore;
   return async (req, res, next) => {
     const key = options.key(req);
     if (key === null) {
@@ -48,19 +52,21 @@ export function rateLimit(options: RateLimitOptions): RequestHandler {
     // Every request takes a slot before the handler runs, so a burst of parallel requests can't
     // all slip past the check while the first ones are still running (a brute-force bypass).
     let reserved: { count: number; resetAt: number };
+    // The store that took the slot, so the slot goes back to the same one.
+    let counter = store;
     try {
       reserved = await store.reserve(id, options.windowMs);
     } catch (error) {
       logRedisError(error);
-      next();
-      return;
+      counter = fallbackStore;
+      reserved = await fallbackStore.reserve(id, options.windowMs);
     }
     if (countFailuresOnly) {
       // Only client failures (4xx) keep their slot. Successes, server errors (a database outage is
       // not the client's fault) and requests refused with 429 hand it back afterwards.
       res.on("finish", () => {
         const failed = res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 429;
-        if (!failed) store.release(id).catch(logRedisError);
+        if (!failed) counter.release(id).catch(logRedisError);
       });
     }
 

@@ -72,7 +72,8 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 
 | Method | Path | Auth | Purpose | Status |
 | --- | --- | --- | --- | --- |
-| POST | `/auth/signup` | — | Create an account | Built |
+| POST | `/auth/signup` | — | `{ email, password }` → always `202`, no body; emails a "finish signing up" link (or, for a registered email, a "you already have an account" note) | Built |
+| POST | `/auth/signup/confirm` | — | `{ token, password }` from that link → `201`, the new (verified) account's session, like log-in | Built |
 | POST | `/auth/login` | — | Email + password | Built |
 | POST | `/auth/refresh` | refresh token | Rotate the refresh token; new access token | Built |
 | POST | `/auth/logout` | refresh token | Revoke the refresh token, clear the cookie | Built |
@@ -91,23 +92,32 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 | | Under 8 characters | Use at least 8 characters. |
 | | Over 72 **bytes** (bcrypt's limit) | Use 72 characters or fewer. |
 | | No letter or no number | Use at least one letter and one number. |
-| `password` (log-in) | Empty only | Enter your password. |
+| `password` (log-in) | Empty | Enter your password. |
+| | Over 72 bytes (sign-up never allows it, so it can't match) | That email and password don't match. |
+| `password` (sign-up confirm) | Empty | Enter the password you chose. |
+| | Over 72 bytes | That isn't the password you chose when you signed up. |
 
-`POST /auth/signup` `{ "email": "kavya@example.com", "password": "rentit2026" }`
+**Sign-up is email-first**, so it never tells anyone which emails have accounts, and nobody can plant an account (and a password they know) on someone else's address.
+
+`POST /auth/signup` `{ "email": "kavya@example.com", "password": "rentit2026" }` → `202`, no body, for new and registered emails alike. The password is checked against the rules and hashed for every request before answering (so the timing is the same too); the lookup and the email happen after the response:
+- **New email:** a pending sign-up (`pending_signups`: the email, the password hash, the link's SHA-256) and a "Finish signing up" email with `${WEB_APP_URL}/finish-signup?token=…`, valid 24 hours. **No account exists yet**: log-in with that email gets the usual `401 INVALID_CREDENTIALS`. Signing up again replaces the pending sign-up: only the newest link (and its password) works.
+- **Registered email:** the owner gets "You already have a GearLoop account" with log-in and reset links; the account is untouched. Blocked or deleted accounts get nothing.
+
+`POST /auth/signup/confirm` `{ "token": "…", "password": "rentit2026", "client"? }` → `201`, same body and cookie as log-in:
 
 ```json
 // 201, plus Set-Cookie: rx_refresh=…; HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth
 {
-  "user": { "id": "…", "email": "kavya@example.com", "name": null, "phone": null, "phoneVerified": false },
+  "user": { "id": "…", "email": "kavya@example.com", "name": null, "phone": null, "phoneVerified": false, "emailVerified": true },
   "accessToken": "eyJ…"
 }
 ```
 
-`409 EMAIL_TAKEN` → `fields.email`: "An account with this email already exists. Log in instead." (case-insensitive: `citext` column). **Known trade-off:** this tells anyone whether an email has an account (limited to 5 checks per 15 minutes per IP). It goes away with email verification: sign-up will then answer the same way for new and existing emails and send the existing owner a "you already have an account" email.
+The password must be the one chosen at sign-up, so someone who only has the inbox (not the sign-up) can't finish an account someone else started: a wrong one → `401 INVALID_CREDENTIALS`, `fields.password`: "That isn't the password you chose when you signed up."; after 5 wrong ones the link stops working. Used, expired, replaced or unknown links, and links whose address got an account meanwhile (Google) → `400 INVALID_LINK`. The account starts **verified** (the link proved the inbox). The website opens the link, asks for the password, and is signed in; the Flutter app can call the same endpoint from a deep link, or the user finishes on the website and then logs in in the app.
 
 `POST /auth/login` `{ "email", "password" }` → `200`, same body and cookie as sign-up. A wrong password and an unknown email both get the identical `401 INVALID_CREDENTIALS` with `fields.password`: "That email and password don't match.", and take the same time (bcrypt runs against a dummy hash), so the response never reveals which emails have accounts.
 
-**No duplicate accounts.** Every email is trimmed, Unicode-normalised (NFKC, so fullwidth "ｔｅｓｔ" equals "test") and lower-cased before use, and `users.email` is a case-insensitive unique column, so one address written differently is always one account; simultaneous sign-ups with one email create exactly one. Gmail dots and `+tags` are different addresses on purpose (other providers treat them differently); one person, one renter is enforced later by the unique verified phone needed before booking.
+**No duplicate accounts.** Every email is trimmed, Unicode-normalised (NFKC, so fullwidth "ｔｅｓｔ" equals "test") and lower-cased before use, and `users.email` is a case-insensitive unique column, so one address written differently is always one account; simultaneous sign-ups with one email leave one pending sign-up, and simultaneous confirms of its link create exactly one account. Gmail dots and `+tags` are different addresses on purpose (other providers treat them differently); one person, one renter is enforced later by the unique verified phone needed before booking.
 
 **Google sign-in** (`POST /auth/google` `{ "idToken": "…", "client"?: "mobile" }`). The web or app signs the user in with Google and sends the ID token; the API never trusts an email typed by the client. A token is accepted only if:
 
@@ -141,14 +151,14 @@ Not configured (`GOOGLE_CLIENT_IDS` empty) → `503 GOOGLE_SIGNIN_UNAVAILABLE`. 
 
 ### Emailed links: verify email, reset password
 
-Emails go out through Resend (`RESEND_API_KEY`) or any SMTP server such as Gmail with an App Password (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`); production needs one of them and `EMAIL_FROM`. Locally, with neither, the API prints each email, links included, to its console. Links point at the website (`WEB_APP_URL`): `/verify-email?token=…` and `/reset-password?token=…`. The website page sends the token to the API with a `POST`, so email scanners that open links can't use them up.
+Emails go out through Resend (`RESEND_API_KEY`) or any SMTP server such as Gmail with an App Password (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`); production needs one of them and `EMAIL_FROM`. Locally, with neither, the API prints each email, links included, to its console. Links point at the website (`WEB_APP_URL`): `/finish-signup?token=…`, `/verify-email?token=…` and `/reset-password?token=…`. The website page sends the token to the API with a `POST`, so email scanners that open links can't use them up.
 
 - **Tokens:** 32 random bytes (43 base64url characters). Only the SHA-256 is stored (`email_tokens`). Each works **once**, only the **newest** link of each kind works, and a link only counts for the address it was sent to. Used, expired, replaced or unknown → `400 INVALID_LINK` ("This link has expired or was already used. Ask for a new one."); a malformed token → `400 VALIDATION_FAILED` (`fields.token`).
-- **Verify email:** sign-up sends the link (valid 24 hours) after responding, so a slow email service never delays or fails a sign-up. Using it sets `email_verified_at`; it works without being logged in (it may be opened on another device) and answers only `{ email, emailVerified: true }`, never the profile. `POST /me/email/verification` (Bearer) sends a new link → `202`; `409 EMAIL_ALREADY_VERIFIED`; `503 EMAIL_UNAVAILABLE` if the email service fails.
+- **Verify email:** for accounts whose email isn't verified yet (password accounts made before email-first sign-up; new ones are verified by their sign-up link). The link is valid 24 hours. Using it sets `email_verified_at`; it works without being logged in (it may be opened on another device) and answers only `{ email, emailVerified: true }`, never the profile. `POST /me/email/verification` (Bearer) sends a new link → `202`; `409 EMAIL_ALREADY_VERIFIED`; `503 EMAIL_UNAVAILABLE` if the email service fails.
 - **Forgot password:** always `202` with no body, at once. The account lookup and the email happen after the response, so neither the answer nor its timing reveals which emails are registered. Blocked, deleted and unknown accounts get nothing. Google-only accounts get a "set a password" link (Google sign-in keeps working).
 - **Reset password:** the same password rules as sign-up. The new password is hashed **before** the link is used up, so a weak password (`400`) or a busy server (`503`) doesn't waste it. On success: the password changes, every session on every device ends (access tokens stop at once), the email counts as verified (the link proved the inbox is theirs), and a "your password was changed" email goes out. `204`: the website sends the user to log in.
 
-Password sign-ups are unverified until the link is used: `emailVerified: false` tells the app to nudge the user, and the verified phone is still required before booking.
+`emailVerified: false` (only accounts from before email-first sign-up) tells the app to nudge the user; the verified phone is still required before booking.
 
 **The website calls the API from its server** (Next.js Server Actions / route handlers, a "backend for frontend"). It sends `"client": "mobile"` so tokens come back in the body, keeps them in its own httpOnly cookies, and never exposes them to browser JavaScript. Because every such request comes from the website server's address, it also sends:
 
@@ -504,13 +514,14 @@ Jobs carry the booking's status at the time they were scheduled and do nothing i
 
 ## Rate limits
 
-Fixed windows (`src/middlewares/rate-limit.ts`). With `REDIS_URL` set, counters live in Redis (`src/lib/limit-store.ts`): every API instance shares one count, deploys don't reset lockouts, and each check or refund is one atomic Lua script. Without it they live in memory, which is fine for a single instance only; production logs a warning. If Redis is unreachable, requests go through and the error is logged, so a Redis outage can't take the API down. "IP" means the client address with IPv6 grouped by its /56 network (a typical customer allocation), so rotating addresses inside it doesn't reset a limit.
+Fixed windows (`src/middlewares/rate-limit.ts`). With `REDIS_URL` set, counters live in Redis (`src/lib/limit-store.ts`): every API instance shares one count, deploys don't reset lockouts, and each check or refund is one atomic Lua script. Without it they live in memory, which is fine for a single instance only; production logs a warning. If Redis is unreachable, the error is logged and each instance counts in its own memory until Redis answers again: a Redis outage can't take the API down, and the limits (login guessing above all) never switch off. "IP" means the client address with IPv6 grouped by its /56 network (a typical customer allocation), so rotating addresses inside it doesn't reset a limit.
 
 | Scope | Limit | Counted by |
 | --- | --- | --- |
 | Every `/api/v1` route | 600 per minute | IP (high, because many people share one mobile-carrier IP; it only stops floods) |
 | Routes that read an access token (`requireAuth`, `optionalAuth`) | 100 per minute | User |
-| `POST /auth/signup` | 5 per 15 minutes, every attempt | IP, and separately email |
+| `POST /auth/signup` | Every attempt (each one sends an email): 5 per 15 minutes per IP; 5 per hour per email | IP, email |
+| `POST /auth/signup/confirm` | Failed attempts only: 20 per 15 minutes; and 5 wrong passwords end the link | IP; the link |
 | `POST /auth/login` | Failed attempts (4xx) only: 5 per email from one IP, 30 per email from all IPs, 50 per IP | IP + email, email, IP |
 | `POST /auth/refresh` | Invalid tokens only: 30 per 15 minutes; calls with no token aren't counted | IP |
 | `POST /auth/password/forgot` | Every request: 10 per 15 minutes per IP; 5 per hour per email (no inbox flooding) | IP, email |

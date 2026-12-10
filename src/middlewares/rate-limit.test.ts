@@ -85,6 +85,27 @@ describe("rateLimit", () => {
   });
 });
 
+describe("when the store is down (Redis unreachable)", () => {
+  /** A store whose every call fails, like Redis during an outage. */
+  const brokenStore: LimitStore = {
+    reserve: () => Promise.reject(new Error("connect ECONNREFUSED")),
+    release: () => Promise.reject(new Error("connect ECONNREFUSED")),
+  };
+
+  test("requests still go through, and the limit still holds, counted in this instance's memory", async () => {
+    const app = appWith("all", brokenStore);
+    for (let i = 0; i < 3; i++) expect((await request(app).get("/").query({ who: "a" })).status).toBe(200);
+    expect((await request(app).get("/").query({ who: "a" })).status).toBe(429);
+  });
+
+  test("count: failures still stops guessing and still hands back slots for successes", async () => {
+    const app = appWith("failures", brokenStore);
+    for (let i = 0; i < 5; i++) expect((await request(app).get("/").query({ who: "a" })).status).toBe(200);
+    for (let i = 0; i < 3; i++) expect((await request(app).get("/").query({ who: "a", status: 401 })).status).toBe(401);
+    expect((await request(app).get("/").query({ who: "a" })).status).toBe(429);
+  });
+});
+
 describe("shared Redis store (several API instances)", () => {
   // One in-process Redis (Lua included) shared by two separate apps, like two servers behind a load balancer.
   const newRedis = () => new RedisMock({ host: `test-${Math.random()}` });
@@ -130,14 +151,6 @@ describe("shared Redis store (several API instances)", () => {
     expect(await redis.pttl("rl:k")).toBeGreaterThan(59_000);
   });
 
-  test("if the store is down, requests go through instead of failing", async () => {
-    const broken: LimitStore = {
-      reserve: () => Promise.reject(new Error("connection refused")),
-      release: () => Promise.reject(new Error("connection refused")),
-    };
-    const app = appWith("all", broken);
-    for (let i = 0; i < 5; i++) expect((await request(app).get("/").query({ who: "x" })).status).toBe(200);
-  });
 });
 
 describe("app-wide limits", () => {

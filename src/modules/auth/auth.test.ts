@@ -11,6 +11,7 @@ import { createApp } from "../../app.ts";
 import { prisma } from "../../lib/db.ts";
 import { settleBackground } from "../../lib/background.ts";
 import { resetRateLimits } from "../../middlewares/rate-limit.ts";
+import { confirmSignup, emailsTo, finishSignupToken, signUpAndConfirm } from "../../test-support/signup.ts";
 
 const app = createApp();
 const PASSWORD = "rentit2026";
@@ -40,8 +41,14 @@ const errorBody = z.strictObject({
 const errorOf = (res: request.Response) => errorBody.parse(res.body).error;
 const newEmail = () => `test-auth-${randomUUID().slice(0, 8)}@rentxplay.test`;
 
-async function signUp(email = newEmail(), password = PASSWORD) {
+/** Only the first step: POST /auth/signup (202 and an email). */
+function startSignUp(email = newEmail(), password = PASSWORD) {
   return request(app).post("/api/v1/auth/signup").send({ email, password });
+}
+
+/** The whole sign-up (the emailed link confirmed with the same password): 201 with the session. */
+function signUp(email = newEmail(), password = PASSWORD) {
+  return signUpAndConfirm(app, { email, password });
 }
 
 function logIn(email: string, password = PASSWORD) {
@@ -75,17 +82,53 @@ afterAll(async () => {
   // Sign-ups send their verification email after responding; let that finish first.
   await settleBackground();
   await prisma.user.deleteMany({ where: { email: { startsWith: "test-auth-", endsWith: "@rentxplay.test" } } });
+  await prisma.pendingSignup.deleteMany({ where: { email: { startsWith: "test-auth-", endsWith: "@rentxplay.test" } } });
   await prisma.$disconnect();
 });
 
 describe("POST /api/v1/auth/signup", () => {
-  test("201 with { user, accessToken } and an httpOnly, Secure, SameSite=Lax refresh cookie", async () => {
+  test("202 with no body, and no account until the emailed link is used", async () => {
+    const email = newEmail();
+    const res = await startSignUp(email);
+    expect(res.status).toBe(202);
+    expect(res.text).toBe("");
+    expect(refreshSetCookie(res)).toBeUndefined();
+
+    const sent = await emailsTo(email);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.subject).toMatch(/finish signing up/i);
+    expect(await prisma.user.count({ where: { email } })).toBe(0);
+    // Nobody can log in to it yet: an unconfirmed sign-up is not an account.
+    expect((await logIn(email)).status).toBe(401);
+  });
+
+  test("a registered email gets the same 202; its owner is emailed and nothing changes", async () => {
+    const email = newEmail();
+    expect((await signUp(email)).status).toBe(201);
+    const before = await prisma.user.findUniqueOrThrow({ where: { email } });
+
+    const res = await startSignUp(email.toUpperCase(), "attacker-pass-1");
+    expect(res.status).toBe(202);
+    expect(res.text).toBe("");
+
+    const sent = (await emailsTo(email)).at(-1);
+    expect(sent?.subject).toMatch(/already have/i);
+    expect(sent?.text).not.toContain("/finish-signup");
+    expect(await prisma.pendingSignup.count({ where: { email } })).toBe(0);
+    expect(await prisma.user.findUniqueOrThrow({ where: { email } })).toEqual(before);
+    // The old password still works; the new one never does.
+    expect((await logIn(email)).status).toBe(200);
+    expect((await logIn(email, "attacker-pass-1")).status).toBe(401);
+  });
+
+  test("confirmed: 201 with { user, accessToken } and an httpOnly, Secure, SameSite=Lax refresh cookie", async () => {
     const email = newEmail();
     const res = await signUp(email);
 
     expect(res.status).toBe(201);
     const { user } = sessionBody.parse(res.body);
-    expect(user).toMatchObject({ email, name: null, phone: null, phoneVerified: false });
+    // Using the emailed link proved the inbox, so the email is verified from the start.
+    expect(user).toMatchObject({ email, name: null, phone: null, phoneVerified: false, emailVerified: true });
 
     const cookie = refreshSetCookie(res);
     expect(cookie).toMatch(/HttpOnly/);
@@ -105,21 +148,72 @@ describe("POST /api/v1/auth/signup", () => {
     expect(sessionBody.parse(res.body).user.email).toBe(email);
   });
 
-  test("409 EMAIL_TAKEN for an email that already has an account, in any letter case", async () => {
+  test("confirming needs the password chosen at sign-up; 5 wrong ones end the link", async () => {
     const email = newEmail();
-    await signUp(email);
+    await startSignUp(email);
+    const token = await finishSignupToken(email);
 
-    const res = await signUp(email.toUpperCase());
-    expect(res.status).toBe(409);
-    expect(errorOf(res)).toMatchObject({
-      code: "EMAIL_TAKEN",
-      fields: { email: "An account with this email already exists. Log in instead." },
+    const wrong = await confirmSignup(app, { token, password: "not-mine-1" });
+    expect(wrong.status).toBe(401);
+    expect(errorOf(wrong)).toEqual({
+      code: "INVALID_CREDENTIALS",
+      message: "That isn't the password you chose when you signed up.",
+      fields: { password: "That isn't the password you chose when you signed up." },
     });
+    for (let i = 0; i < 4; i++) await confirmSignup(app, { token, password: "not-mine-1" });
+
+    const right = await confirmSignup(app, { token, password: PASSWORD });
+    expect([right.status, errorOf(right).code]).toEqual([400, "INVALID_LINK"]);
+    expect(await prisma.user.count({ where: { email } })).toBe(0);
   });
 
-  test("ignores mass-assignment fields like role, strikes, kycStatus, and emailVerifiedAt on signup", async () => {
+  test("the link works once", async () => {
     const email = newEmail();
-    const res = await request(app).post("/api/v1/auth/signup").send({
+    await startSignUp(email);
+    const token = await finishSignupToken(email);
+    expect((await confirmSignup(app, { token, password: PASSWORD })).status).toBe(201);
+
+    const again = await confirmSignup(app, { token, password: PASSWORD });
+    expect([again.status, errorOf(again).code]).toEqual([400, "INVALID_LINK"]);
+  });
+
+  test("signing up again replaces the earlier link and password", async () => {
+    const email = newEmail();
+    await startSignUp(email, "first-pass-1");
+    const first = await finishSignupToken(email);
+    await startSignUp(email, "second-pass-2");
+    const second = await finishSignupToken(email);
+
+    const old = await confirmSignup(app, { token: first, password: "first-pass-1" });
+    expect([old.status, errorOf(old).code]).toEqual([400, "INVALID_LINK"]);
+    expect((await confirmSignup(app, { token: second, password: "first-pass-1" })).status).toBe(401);
+    expect((await confirmSignup(app, { token: second, password: "second-pass-2" })).status).toBe(201);
+  });
+
+  test("an expired link doesn't work", async () => {
+    const email = newEmail();
+    await startSignUp(email);
+    const token = await finishSignupToken(email);
+    await prisma.pendingSignup.updateMany({ where: { email }, data: { expiresAt: new Date(Date.now() - 1000) } });
+
+    const res = await confirmSignup(app, { token, password: PASSWORD });
+    expect([res.status, errorOf(res).code]).toEqual([400, "INVALID_LINK"]);
+  });
+
+  test("a link whose address got an account meanwhile (Google) is used up, not a second account", async () => {
+    const email = newEmail();
+    await startSignUp(email);
+    const token = await finishSignupToken(email);
+    await prisma.user.create({ data: { email, emailVerifiedAt: new Date() } });
+
+    const res = await confirmSignup(app, { token, password: PASSWORD });
+    expect([res.status, errorOf(res).code]).toEqual([400, "INVALID_LINK"]);
+    expect(await prisma.pendingSignup.count({ where: { email } })).toBe(0);
+  });
+
+  test("ignores mass-assignment fields like role, strikes, kycStatus, and blockedAt on signup", async () => {
+    const email = newEmail();
+    const res = await signUpAndConfirm(app, {
       email,
       password: PASSWORD,
       role: "admin",
@@ -129,9 +223,9 @@ describe("POST /api/v1/auth/signup", () => {
       blockedAt: new Date().toISOString(),
     });
     expect(res.status).toBe(201);
-    expect(sessionBody.parse(res.body).user).toMatchObject({ role: "user", emailVerified: false, phoneVerified: false });
+    expect(sessionBody.parse(res.body).user).toMatchObject({ role: "user", phoneVerified: false });
     const row = await prisma.user.findUniqueOrThrow({ where: { email } });
-    expect(row).toMatchObject({ role: "user", strikes: 0, kycStatus: "none", emailVerifiedAt: null, blockedAt: null });
+    expect(row).toMatchObject({ role: "user", strikes: 0, kycStatus: "none", blockedAt: null });
   });
 
   test.each([
@@ -159,17 +253,23 @@ describe("no duplicate accounts", () => {
     const fullwidth = email.replace("test", "ｔｅｓｔ"); // fullwidth letters, NFKC-equal to ASCII
     for (const variant of [email.toUpperCase(), `  ${email}  `, fullwidth]) {
       resetRateLimits();
-      const res = await signUp(variant);
-      expect([res.status, errorOf(res).code]).toEqual([409, "EMAIL_TAKEN"]);
+      expect((await startSignUp(variant)).status).toBe(202);
+      expect((await emailsTo(email)).at(-1)?.subject).toMatch(/already have/i);
     }
+    expect(await prisma.pendingSignup.count({ where: { email } })).toBe(0);
     resetRateLimits();
     expect((await logIn(fullwidth)).status).toBe(200);
   });
 
-  test("simultaneous sign-ups with one email create exactly one account", async () => {
+  test("simultaneous sign-ups with one email leave one link, and it makes one account", async () => {
     const email = newEmail();
-    const results = await Promise.all(Array.from({ length: 5 }, () => signUp(email)));
-    expect(results.map((res) => res.status).sort()).toEqual([201, 409, 409, 409, 409]);
+    const results = await Promise.all(Array.from({ length: 5 }, () => startSignUp(email)));
+    expect(results.map((res) => res.status)).toEqual([202, 202, 202, 202, 202]);
+    const token = await finishSignupToken(email);
+    expect(await prisma.pendingSignup.count({ where: { email } })).toBe(1);
+
+    const confirms = await Promise.all(Array.from({ length: 3 }, () => confirmSignup(app, { token, password: PASSWORD })));
+    expect(confirms.map((res) => res.status).sort()).toEqual([201, 400, 400]);
     expect(await prisma.user.count({ where: { email } })).toBe(1);
   });
 });
@@ -196,6 +296,18 @@ describe("POST /api/v1/auth/login", () => {
       message: "That email and password don't match.",
       fields: { password: "That email and password don't match." },
     });
+  });
+
+  test("a password over 72 bytes is refused before any check, in the wrong-password words", async () => {
+    const email = newEmail();
+    await signUp(email);
+
+    // Longer than sign-up allows, so it can't be the password; no bcrypt check runs.
+    const res = await logIn(email, PASSWORD + "x".repeat(80));
+    expect(res.status).toBe(400);
+    const error = errorOf(res);
+    expect(error.code).toBe("VALIDATION_FAILED");
+    expect(error.fields?.["password"]).toBe("That email and password don't match.");
   });
 
   test("an unknown email gets exactly the same 401 as a wrong password", async () => {
@@ -274,8 +386,8 @@ describe("POST /api/v1/auth/login", () => {
   });
 
   test("sign-up counts every attempt: 429 on the 6th from one IP", async () => {
-    for (let i = 0; i < 5; i++) expect((await signUp()).status).toBe(201);
-    expect((await signUp()).status).toBe(429);
+    for (let i = 0; i < 5; i++) expect((await startSignUp()).status).toBe(202);
+    expect((await startSignUp()).status).toBe(429);
   });
 });
 
@@ -371,9 +483,7 @@ describe("refresh tokens", () => {
   });
 
   test("the Flutter app gets the refresh token in the body instead of a cookie", async () => {
-    const signup = await request(app)
-      .post("/api/v1/auth/signup")
-      .send({ email: newEmail(), password: PASSWORD, client: "mobile" });
+    const signup = await signUpAndConfirm(app, { email: newEmail(), password: PASSWORD, client: "mobile" });
     expect(signup.status).toBe(201);
     const { refreshToken } = mobileSessionBody.parse(signup.body);
     expect(refreshSetCookie(signup)).toBeUndefined();
@@ -413,7 +523,7 @@ describe("GET /api/v1/me", () => {
       phone: null,
       role: "user",
       phoneVerified: false,
-      emailVerified: false,
+      emailVerified: true,
       googleConnected: false,
     });
   });
@@ -446,7 +556,7 @@ describe("GET /api/v1/me", () => {
   });
 
   test("logging out ends the access token at once, not 15 minutes later", async () => {
-    const res = await request(app).post("/api/v1/auth/signup").send({ email: newEmail(), password: PASSWORD, client: "mobile" });
+    const res = await signUpAndConfirm(app, { email: newEmail(), password: PASSWORD, client: "mobile" });
     const { accessToken, refreshToken } = mobileSessionBody.parse(res.body);
     const me = () => request(app).get("/api/v1/me").set("Authorization", `Bearer ${accessToken}`);
     expect((await me()).status).toBe(200);
@@ -457,7 +567,7 @@ describe("GET /api/v1/me", () => {
   });
 
   test("when a stolen refresh token is detected, the thief's access tokens stop working too", async () => {
-    const first = await request(app).post("/api/v1/auth/signup").send({ email: newEmail(), password: PASSWORD, client: "mobile" });
+    const first = await signUpAndConfirm(app, { email: newEmail(), password: PASSWORD, client: "mobile" });
     const stolen = mobileSessionBody.parse(first.body).refreshToken;
     const rotated = mobileSessionBody.omit({ user: true }).parse((await request(app).post("/api/v1/auth/refresh").send({ refreshToken: stolen })).body);
     expect((await request(app).get("/api/v1/me").set("Authorization", `Bearer ${rotated.accessToken}`)).status).toBe(200);
@@ -507,7 +617,7 @@ const sessionsListBody = z.strictObject({
 describe("session management", () => {
   test("GET /me/sessions lists active sessions without token hashes and marks the current session", async () => {
     const email = newEmail();
-    const first = mobileSessionBody.parse((await request(app).post("/api/v1/auth/signup").set("User-Agent", "Phone/1.0").send({ email, password: PASSWORD, client: "mobile" })).body);
+    const first = mobileSessionBody.parse((await signUpAndConfirm(app, { email, password: PASSWORD, client: "mobile" }, { "User-Agent": "Phone/1.0" })).body);
     const second = mobileSessionBody.parse((await request(app).post("/api/v1/auth/login").set("User-Agent", "Web/2.0").send({ email, password: PASSWORD, client: "mobile" })).body);
 
     const res = await request(app).get("/api/v1/me/sessions").set("Authorization", `Bearer ${second.accessToken}`);
@@ -525,9 +635,9 @@ describe("session management", () => {
 
   test("DELETE /me/sessions/:id revokes own session and returns 404 for another user's session", async () => {
     const emailA = newEmail();
-    const s1 = mobileSessionBody.parse((await request(app).post("/api/v1/auth/signup").send({ email: emailA, password: PASSWORD, client: "mobile" })).body);
+    const s1 = mobileSessionBody.parse((await signUpAndConfirm(app, { email: emailA, password: PASSWORD, client: "mobile" })).body);
     const s2 = mobileSessionBody.parse((await request(app).post("/api/v1/auth/login").send({ email: emailA, password: PASSWORD, client: "mobile" })).body);
-    const other = mobileSessionBody.parse((await request(app).post("/api/v1/auth/signup").send({ email: newEmail(), password: PASSWORD, client: "mobile" })).body);
+    const other = mobileSessionBody.parse((await signUpAndConfirm(app, { email: newEmail(), password: PASSWORD, client: "mobile" })).body);
 
     const listA = sessionsListBody.parse((await request(app).get("/api/v1/me/sessions").set("Authorization", `Bearer ${s2.accessToken}`)).body).data;
     const otherSessionOfA = listA.find((s) => !s.current);

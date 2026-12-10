@@ -5,7 +5,35 @@ import { APP_NAME, buildEmail } from "../../lib/mailer.ts";
  * The emails the auth flows send. No user-supplied text goes into them (not even the name), so
  * nothing can be injected into the HTML; links are our own address plus a base64url token.
  */
-export const linkTo = (path: "/verify-email" | "/reset-password", token: string) => `${env.email.webAppUrl}${path}?token=${token}`;
+export const linkTo = (path: "/verify-email" | "/reset-password" | "/finish-signup", token: string) =>
+  `${env.email.webAppUrl}${path}?token=${token}`;
+/** A plain page on the website, no token. */
+export const pageUrl = (path: "/login" | "/forgot-password") => `${env.email.webAppUrl}${path}`;
+
+export const finishSignupMessage = (to: string, url: string) =>
+  buildEmail(
+    to,
+    `Finish signing up for ${APP_NAME}`,
+    [
+      `Someone started a ${APP_NAME} account with this email address. If it was you, open the link and enter the password you chose to finish.`,
+      "The link works once and expires in 24 hours.",
+    ],
+    { label: "Finish signing up", url },
+    `If you didn't sign up, ignore this email: no account is made without the password.`,
+  );
+
+/** Sign-up with an address that already has an account: tell the owner, change nothing. */
+export const accountExistsMessage = (to: string) =>
+  buildEmail(
+    to,
+    `You already have a ${APP_NAME} account`,
+    [
+      `Someone tried to sign up for ${APP_NAME} with this email address, but it already has an account, so nothing new was made.`,
+      `If it was you, log in instead. Forgot your password? Reset it here: ${pageUrl("/forgot-password")}`,
+    ],
+    { label: "Log in", url: pageUrl("/login") },
+    "If it wasn't you, ignore this email: nothing changed on your account.",
+  );
 
 export const verifyEmailMessage = (to: string, url: string) =>
   buildEmail(

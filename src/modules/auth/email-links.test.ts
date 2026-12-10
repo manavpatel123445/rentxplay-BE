@@ -12,6 +12,8 @@ import { settleBackground } from "../../lib/background.ts";
 import { prisma } from "../../lib/db.ts";
 import { testOutbox } from "../../lib/mailer.ts";
 import { resetRateLimits } from "../../middlewares/rate-limit.ts";
+import { signUpAndConfirm } from "../../test-support/signup.ts";
+import { sendVerificationEmail } from "./auth.service.ts";
 
 const app = createApp();
 const PASSWORD = "rentit2026";
@@ -29,12 +31,19 @@ beforeEach(() => {
 afterAll(async () => {
   await settleBackground();
   await prisma.user.deleteMany({ where: { email: { startsWith: "test-links-" } } });
+  await prisma.pendingSignup.deleteMany({ where: { email: { startsWith: "test-links-" } } });
   await prisma.$disconnect();
 });
 
+/**
+ * An account whose email isn't verified, with a verification link emailed. Sign-ups are verified by
+ * their own link now, so these are accounts from before email-first sign-up: made the new way, then
+ * marked unverified and sent the link such accounts got.
+ */
 async function signUp(email = newEmail()) {
-  const res = await request(app).post("/api/v1/auth/signup").send({ email, password: PASSWORD });
+  const res = await signUpAndConfirm(app, { email, password: PASSWORD });
   expect(res.status).toBe(201);
+  await sendVerificationEmail(await prisma.user.update({ where: { email }, data: { emailVerifiedAt: null } }));
   return { email, accessToken: session.parse(res.body).accessToken, cookie: (res.get("Set-Cookie") ?? [])[0]?.split(";")[0] ?? "" };
 }
 
@@ -60,12 +69,11 @@ const logIn = (email: string, password: string) => request(app).post("/api/v1/au
 const tokenRow = (token: string) => prisma.emailToken.findUnique({ where: { tokenHash: createHash("sha256").update(token).digest("hex") } });
 
 describe("email verification", () => {
-  test("sign-up emails a link; using it verifies the email once", async () => {
+  test("an unverified account's link verifies the email once", async () => {
     const { email, accessToken } = await signUp();
-    const sent = await emailsTo(email);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]?.subject).toMatch(/confirm your email/i);
-    expect(sent[0]?.html).toContain("/verify-email?token=");
+    const sent = (await emailsTo(email)).at(-1);
+    expect(sent?.subject).toMatch(/confirm your email/i);
+    expect(sent?.html).toContain("/verify-email?token=");
 
     const token = await linkToken(email, "/verify-email");
     // Only the hash is stored.

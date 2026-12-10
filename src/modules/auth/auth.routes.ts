@@ -8,6 +8,7 @@ import { ipKey, rateLimit } from "../../middlewares/rate-limit.ts";
 import { authOf, requireAuth } from "../../middlewares/require-auth.ts";
 import { clientIpOf } from "../../middlewares/web-proxy.ts";
 import {
+  confirmSignupSchema,
   forgotPasswordSchema,
   googleCodeSchema,
   googleSchema,
@@ -17,7 +18,16 @@ import {
   signupSchema,
   verifyEmailSchema,
 } from "./auth.schemas.ts";
-import { login, type PublicUser, requestPasswordReset, resetPassword, signInWithGoogle, signup, verifyEmail } from "./auth.service.ts";
+import {
+  confirmSignup,
+  login,
+  type PublicUser,
+  requestPasswordReset,
+  resetPassword,
+  signInWithGoogle,
+  signup,
+  verifyEmail,
+} from "./auth.service.ts";
 import { exchangeGoogleCode, verifyGoogleIdToken } from "./google.ts";
 import { revokeAllSessions, revokeRefreshToken, rotateRefreshToken, signAccessToken } from "./tokens.ts";
 
@@ -79,9 +89,11 @@ const ipAndEmailOf = (req: Request) => {
   return email === null ? null : `${ipKey(req)}|${email}`;
 };
 
+// Every sign-up sends an email, so like "forgot password": per address per hour, so nobody can
+// flood someone's inbox.
 const signupLimits = [
   rateLimit({ name: "signup:ip", limit: 5, windowMs: FIFTEEN_MINUTES, key: ipKey }),
-  rateLimit({ name: "signup:email", limit: 5, windowMs: FIFTEEN_MINUTES, key: emailOf }),
+  rateLimit({ name: "signup:email", limit: 5, windowMs: 4 * FIFTEEN_MINUTES, key: emailOf }),
 ];
 const loginLimits = [
   rateLimit({ name: "login:ip", limit: 50, windowMs: FIFTEEN_MINUTES, key: ipKey, count: "failures" }),
@@ -108,9 +120,14 @@ const refreshLimit = rateLimit({
   count: "failures",
 });
 
+/**
+ * { email, password } → 202 with no body, for new and registered emails alike: the email decides
+ * what happens next (see signup). The account and session come from POST /signup/confirm.
+ */
 authRouter.post("/signup", ...signupLimits, async (req, res) => {
   const input = parseBody(signupSchema, req.body);
-  sendSession(res, 201, input.client, await signup(input, device(req), abortedWhenGone(res)));
+  await signup(input, abortedWhenGone(res));
+  res.status(202).end();
 });
 
 authRouter.post("/login", ...loginLimits, async (req, res) => {
@@ -179,6 +196,15 @@ authRouter.post("/logout-all", ...requireAuth, async (req, res) => {
  * (20 per 15 minutes per IP) to keep scanners off. Successful uses aren't counted.
  */
 const linkLimit = rateLimit({ name: "auth:link", limit: 20, windowMs: FIFTEEN_MINUTES, key: ipKey, count: "failures" });
+
+/**
+ * { token, password, client } from the "finish signing up" link → 201 with the session, like login.
+ * 401 INVALID_CREDENTIALS for a password that isn't the one chosen at sign-up; 400 INVALID_LINK.
+ */
+authRouter.post("/signup/confirm", linkLimit, async (req, res) => {
+  const input = parseBody(confirmSignupSchema, req.body);
+  sendSession(res, 201, input.client, await confirmSignup(input, device(req), abortedWhenGone(res)));
+});
 
 /** { token } from the verification email's link → { email, emailVerified: true }. */
 authRouter.post("/email/verify", linkLimit, async (req, res) => {

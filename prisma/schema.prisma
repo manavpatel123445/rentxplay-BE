@@ -201,6 +201,23 @@ model EmailToken {
   @@map("email_tokens")
 }
 
+/// A password sign-up waiting for its emailed link. No account exists until the link is used with the
+/// password chosen at sign-up, so sign-up answers the same for new and registered emails and nobody
+/// can plant an account on someone else's address. One per email: signing up again replaces it.
+model PendingSignup {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email        String   @unique @db.Citext
+  passwordHash String   @map("password_hash")
+  /// SHA-256 of the token; the token itself exists only in the email.
+  tokenHash    String   @unique @map("token_hash")
+  /// Wrong passwords tried with this link; at 5 the link stops working.
+  failedTries  Int      @default(0) @map("failed_tries")
+  expiresAt    DateTime @map("expires_at") @db.Timestamptz(6)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("pending_signups")
+}
+
 model Address {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId    String   @map("user_id") @db.Uuid

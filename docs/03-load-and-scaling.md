@@ -127,7 +127,7 @@ CPU-bound work scales almost linearly with instances. The database routes and `/
 | 6 | Before launch | Observability: a request log with duration and status (for example `pino-http`), alerts on p99 latency, 5xx rate and 429 rate, and the load balancer health check on `/health/ready`. |
 | 7 | Before launch | Re-run this test on staging with realistic data (thousands of items, real network, the production instance size), plus a soak test (30+ minutes) to catch memory growth. |
 
-Already in place: request body limit 1 MB, header and request timeouts (15 s / 30 s) against slow clients, graceful shutdown on SIGTERM, readiness check, per-IP / per-user / per-route rate limits, and limits that fail open if Redis is down.
+Already in place: request body limit 1 MB, header and request timeouts (15 s / 30 s) against slow clients, graceful shutdown on SIGTERM, readiness check, per-IP / per-user / per-route rate limits, and limits that fall back to per-instance memory counts if Redis is down (they never switch off).
 
 ## Re-running the test
 

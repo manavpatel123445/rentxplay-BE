@@ -13,12 +13,27 @@ import { prisma } from "../../lib/db.ts";
 import { testOutbox } from "../../lib/mailer.ts";
 import { resetRateLimits } from "../../middlewares/rate-limit.ts";
 import { configureWebProxyForTests } from "../../middlewares/web-proxy.ts";
+import { signUpAndConfirm } from "../../test-support/signup.ts";
 import { configureGoogleForTests } from "./google.ts";
 
 const app = createApp();
 const CLIENT_ID = "rentxplay-web.apps.googleusercontent.com";
 const run = randomUUID().slice(0, 8);
 const newEmail = () => `test-google-${randomUUID().slice(0, 8)}@rentxplay.test`;
+
+/** A password account, signed in: the whole sign-up (the emailed link confirmed), 201 with the session. */
+const signUp = (email: string, password = "rentit2026", client?: "mobile") => signUpAndConfirm(app, { email, password, ...(client && { client }) });
+
+/**
+ * A password account whose email was never verified, signed in. Sign-up can't make these any more
+ * (its link verifies the email), but accounts from before email-first sign-up still exist, and the
+ * linking rules must keep treating their passwords as unproven.
+ */
+async function signUpUnverified(email: string, password = "rentit2026", client?: "mobile") {
+  const res = await signUp(email, password, client);
+  await prisma.user.update({ where: { email }, data: { emailVerifiedAt: null } });
+  return res;
+}
 
 type Key = Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
 let googleKey: Key;
@@ -42,6 +57,7 @@ beforeEach(() => {
 afterAll(async () => {
   await settleBackground();
   await prisma.user.deleteMany({ where: { email: { startsWith: "test-google-" } } });
+  await prisma.pendingSignup.deleteMany({ where: { email: { startsWith: "test-google-" } } });
   await prisma.$disconnect();
 });
 
@@ -96,7 +112,7 @@ describe("POST /api/v1/auth/google", () => {
     const googleOnly = newEmail();
     expect((await signIn(await googleToken({ email: googleOnly }))).status).toBe(201);
     const linked = newEmail();
-    expect((await request(app).post("/api/v1/auth/signup").send({ email: linked, password: "rentit2026" })).status).toBe(201);
+    expect((await signUpUnverified(linked)).status).toBe(201);
     expect((await signIn(await googleToken({ email: linked, hd: "rentxplay.test" }))).status).toBe(200);
 
     // The old dummy-hash plaintext, empty-ish and common guesses: always the generic 401, no session.
@@ -149,9 +165,10 @@ describe("POST /api/v1/auth/google", () => {
   });
 
   test("taking back a pre-registered email (Workspace account): Google proves ownership, the planted password stops working", async () => {
-    // Someone signs up first with the victim's email and a password they know.
+    // Someone signed up first with the victim's email and a password they know. (Sign-up can't do this
+    // any more: its link must be opened from the inbox. Accounts planted before that still exist.)
     const email = newEmail();
-    const planted = await request(app).post("/api/v1/auth/signup").send({ email, password: "attacker-pass-1", client: "mobile" });
+    const planted = await signUpUnverified(email, "attacker-pass-1", "mobile");
     expect(planted.status).toBe(201);
     const plantedRefresh = z.object({ refreshToken: z.string() }).parse(planted.body).refreshToken;
 
@@ -168,7 +185,7 @@ describe("POST /api/v1/auth/google", () => {
 
   test("a @gmail.com address is linked automatically (Google is its authority)", async () => {
     const email = `test-google-${randomUUID().slice(0, 8)}@gmail.com`;
-    expect((await request(app).post("/api/v1/auth/signup").send({ email, password: "rentit2026" })).status).toBe(201);
+    expect((await signUpUnverified(email)).status).toBe(201);
     const res = await signIn(await googleToken({ email }));
     expect(res.status).toBe(200);
     expect(session.parse(res.body)).toMatchObject({ passwordRemoved: true, user: { email, emailVerified: true } });
@@ -177,7 +194,7 @@ describe("POST /api/v1/auth/google", () => {
   test("any other address is NOT linked automatically: the existing account keeps its password", async () => {
     // e.g. an old company address whose domain someone else now owns, with a fresh Google account on it.
     const email = newEmail();
-    expect((await request(app).post("/api/v1/auth/signup").send({ email, password: "rentit2026" })).status).toBe(201);
+    expect((await signUp(email)).status).toBe(201);
     const res = await signIn(await googleToken({ sub: `google-${run}-newowner`, email }));
     expect([res.status, errorCode(res)]).toEqual([409, "LINK_REQUIRES_PASSWORD"]);
     expect(errorBody.parse(res.body).error.fields).toEqual({ email });
@@ -191,7 +208,7 @@ describe("POST /api/v1/auth/google", () => {
 
   test("a logged-in user connects Google with POST /me/google, then can sign in with it", async () => {
     const email = newEmail();
-    const signup = await request(app).post("/api/v1/auth/signup").send({ email, password: "rentit2026", client: "mobile" });
+    const signup = await signUpUnverified(email, "rentit2026", "mobile");
     const { accessToken } = z.object({ accessToken: z.string() }).parse(signup.body);
     const connect = (idToken: string) => request(app).post("/api/v1/me/google").set("Authorization", `Bearer ${accessToken}`).send({ idToken });
     const sub = `google-${run}-connect`;
@@ -233,7 +250,7 @@ describe("POST /api/v1/auth/google", () => {
     const sub = `google-${run}-taken`;
     const email = newEmail();
     expect((await signIn(await googleToken({ sub, email }))).status).toBe(201);
-    const other = await request(app).post("/api/v1/auth/signup").send({ email: newEmail(), password: "rentit2026", client: "mobile" });
+    const other = await signUp(newEmail(), "rentit2026", "mobile");
     const { accessToken, user } = z.object({ accessToken: z.string(), user: z.object({ email: z.string() }) }).parse(other.body);
     const res = await request(app)
       .post("/api/v1/me/google")
@@ -374,7 +391,7 @@ describe("POST /api/v1/auth/google/code (the website's redirect sign-in)", () =>
 
   test("the same linking rules apply: a non-Gmail existing account isn't linked", async () => {
     const email = newEmail();
-    expect((await request(app).post("/api/v1/auth/signup").send({ email, password: "rentit2026" })).status).toBe(201);
+    expect((await signUp(email)).status).toBe(201);
     const nonce = randomUUID();
     await googleAnswers({ email, nonce });
     const res = await exchange({ code: "c", codeVerifier: VERIFIER, redirectUri: REDIRECT, nonce });
@@ -384,7 +401,7 @@ describe("POST /api/v1/auth/google/code (the website's redirect sign-in)", () =>
 
   test("connects Google to the logged-in account with POST /me/google/code", async () => {
     const email = newEmail();
-    const signup = await request(app).post("/api/v1/auth/signup").send({ email, password: "rentit2026", client: "mobile" });
+    const signup = await signUp(email, "rentit2026", "mobile");
     const { accessToken } = z.object({ accessToken: z.string() }).parse(signup.body);
     const nonce = randomUUID();
     await googleAnswers({ email, nonce });
@@ -398,7 +415,7 @@ describe("POST /api/v1/auth/google/code (the website's redirect sign-in)", () =>
   });
 
   test("connecting Google: 429 after 20 failed codes from one user in 15 minutes", async () => {
-    const signup = await request(app).post("/api/v1/auth/signup").send({ email: newEmail(), password: "rentit2026", client: "mobile" });
+    const signup = await signUp(newEmail(), "rentit2026", "mobile");
     const { accessToken } = z.object({ accessToken: z.string() }).parse(signup.body);
     resetRateLimits();
     nextReply = () => Response.json({ error: "invalid_grant" }, { status: 400 });

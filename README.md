@@ -59,7 +59,8 @@ The API refuses to start with unsafe settings. `NODE_ENV` must be `development`,
 | GET | `/health` | `{ "status": "ok", "uptimeSeconds": 12 }` |
 | GET | `/health/ready` | `200 { "status": "ready" }`, or `503` when the database is unreachable |
 | GET | `/api/v1` | API name and version |
-| POST | `/api/v1/auth/signup` | `{ email, password }` → `201 { user, accessToken }` + refresh cookie. Name and phone come later |
+| POST | `/api/v1/auth/signup` | `{ email, password }` → always `202`, no body. Emails a "finish signing up" link (or tells a registered email's owner they already have an account) |
+| POST | `/api/v1/auth/signup/confirm` | `{ token, password }` from that link → `201 { user, accessToken }` + refresh cookie. Name and phone come later |
 | POST | `/api/v1/auth/login` | `{ email, password }` → `200`, same shape. Sign-up and log-in: 5 tries per 15 minutes per IP and per email |
 | POST | `/api/v1/auth/google` | `{ idToken }` from Google Sign-In → `201` new / `200` existing, same body as log-in. Only Google-verified emails; needs `GOOGLE_CLIENT_IDS` |
 | POST | `/api/v1/auth/refresh` | Rotates the refresh token (cookie, or `{ refreshToken }` for mobile) → new access token |
@@ -101,7 +102,7 @@ The API refuses to start with unsafe settings. `NODE_ENV` must be `development`,
 
 Every `/api/v1` route is rate limited (600 per minute per IP, 100 per minute per logged-in user, tighter on auth, search and quote): see [Rate limits](docs/02-api-design.md#rate-limits). Over a limit → `429 RATE_LIMITED` with `Retry-After`.
 
-Mobile apps send `"client": "mobile"` on signup and login to get the refresh token in the body instead of a cookie. Full rules: [docs/02-api-design.md](docs/02-api-design.md#auth--mvp-fr-01-fr-02).
+Mobile apps send `"client": "mobile"` on sign-up confirm and login to get the refresh token in the body instead of a cookie. Full rules: [docs/02-api-design.md](docs/02-api-design.md#auth--mvp-fr-01-fr-02).
 
 Unknown routes return `404` with `{ "error": { "code": "not_found", "message": "…" } }`.
 

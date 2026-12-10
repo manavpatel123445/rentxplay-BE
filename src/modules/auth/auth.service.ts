@@ -8,8 +8,16 @@ import { runInBackground } from "../../lib/background.ts";
 import { sendEmail } from "../../lib/mailer.ts";
 import { WorkQueue } from "../../lib/work-queue.ts";
 import type { EmailTokenPurpose } from "../../generated/prisma/enums.ts";
-import type { LoginInput, ResetPasswordInput, SignupInput } from "./auth.schemas.ts";
-import { googleConnectedMessage, linkTo, passwordChangedMessage, resetPasswordMessage, verifyEmailMessage } from "./emails.ts";
+import { type ConfirmSignupInput, type LoginInput, NOT_THE_SIGNUP_PASSWORD, type ResetPasswordInput, type SignupInput } from "./auth.schemas.ts";
+import {
+  accountExistsMessage,
+  finishSignupMessage,
+  googleConnectedMessage,
+  linkTo,
+  passwordChangedMessage,
+  resetPasswordMessage,
+  verifyEmailMessage,
+} from "./emails.ts";
 import type { GoogleIdentity } from "./google.ts";
 import { type DeviceInfo, hashToken, issueRefreshToken, revokeAllSessions, signAccessToken } from "./tokens.ts";
 
@@ -37,27 +45,71 @@ async function startSession(user: User, device: DeviceInfo) {
   return { user: toPublicUser(user), accessToken, refreshToken };
 }
 
-const emailTaken = () =>
-  new HttpError(409, "EMAIL_TAKEN", "An account with this email already exists. Log in instead.", {
-    email: "An account with this email already exists. Log in instead.",
-  });
+const SIGNUP_LINK_TTL_MS = 24 * 60 * 60_000;
+/** Wrong passwords a sign-up link takes before it stops working. */
+const SIGNUP_LINK_TRIES = 5;
 
-export async function signup(input: SignupInput, device: DeviceInfo, signal?: AbortSignal) {
-  const existing = await prisma.user.findUnique({ where: { email: input.email }, select: { id: true } });
-  if (existing) throw emailTaken();
-
+/**
+ * POST /auth/signup. Answers the same 202 for new and registered emails, so sign-up never tells
+ * anyone which emails have accounts. The password is hashed first, for every request, so the
+ * response time is the same too; the lookup and the email happen after the response.
+ * - New email: a pending sign-up and a "finish signing up" link. No account exists until the link is
+ *   used with this same password (confirmSignup), so nobody can plant an account (and a password)
+ *   on someone else's address.
+ * - Registered email: the owner gets a "you already have an account" email; nothing changes.
+ * Deleted or blocked accounts get nothing.
+ */
+export async function signup(input: SignupInput, signal?: AbortSignal) {
   // Native bcrypt runs on libuv's thread pool, so hashing never blocks other requests.
   const passwordHash = await hashing.run(() => hash(input.password, env.auth.bcryptCost), signal);
+  runInBackground("sign-up email", async () => {
+    const existing = await prisma.user.findUnique({ where: { email: input.email }, select: { email: true, deletedAt: true, blockedAt: true } });
+    if (existing) {
+      if (!existing.deletedAt && !existing.blockedAt) await sendEmail(accountExistsMessage(existing.email));
+      return;
+    }
+    const token = randomBytes(32).toString("base64url");
+    const link = { passwordHash, tokenHash: hashToken(token), failedTries: 0, expiresAt: new Date(Date.now() + SIGNUP_LINK_TTL_MS) };
+    await prisma.pendingSignup.deleteMany({ where: { expiresAt: { lte: new Date() } } });
+    // Signing up again replaces the earlier link and password: only the newest email works.
+    await prisma.pendingSignup.upsert({ where: { email: input.email }, create: { email: input.email, ...link }, update: link });
+    await sendEmail(finishSignupMessage(input.email, linkTo("/finish-signup", token)));
+  });
+}
+
+/**
+ * POST /auth/signup/confirm: the emailed link plus the password chosen at sign-up. Creates the
+ * account, already verified (the link proves the inbox), and signs it in. The password check means
+ * someone who only has the inbox (not the sign-up) can't finish an account someone else started.
+ * After SIGNUP_LINK_TRIES wrong passwords the link stops working.
+ */
+export async function confirmSignup(input: ConfirmSignupInput, device: DeviceInfo, signal?: AbortSignal) {
+  const row = await prisma.pendingSignup.findUnique({ where: { tokenHash: hashToken(input.token) } });
+  if (!row || row.expiresAt <= new Date() || row.failedTries >= SIGNUP_LINK_TRIES) throw invalidLink();
+
+  const matches = await hashing.run(() => verify(input.password, row.passwordHash), signal);
+  if (!matches) {
+    await prisma.pendingSignup.updateMany({ where: { id: row.id }, data: { failedTries: { increment: 1 } } });
+    throw new HttpError(401, "INVALID_CREDENTIALS", NOT_THE_SIGNUP_PASSWORD, { password: NOT_THE_SIGNUP_PASSWORD });
+  }
+
+  let user: User;
   try {
-    const user = await prisma.user.create({ data: { email: input.email, passwordHash } });
-    // After the response: a slow or failing email service never holds up or fails a sign-up.
-    runInBackground("verification email", () => sendVerificationEmail(user));
-    return await startSession(user, device);
+    user = await prisma.$transaction(async (tx) => {
+      // Deleting the row is what uses the link up: exactly one request gets past here.
+      const { count } = await tx.pendingSignup.deleteMany({ where: { id: row.id, expiresAt: { gt: new Date() } } });
+      if (count !== 1) throw invalidLink();
+      return tx.user.create({ data: { email: row.email, passwordHash: row.passwordHash, emailVerifiedAt: new Date() } });
+    });
   } catch (error) {
-    // Two sign-ups racing for the same email: the unique index decides.
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") throw emailTaken();
+    // The address got an account meanwhile (Google sign-in): this link has nothing left to do.
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      await prisma.pendingSignup.deleteMany({ where: { id: row.id } });
+      throw invalidLink();
+    }
     throw error;
   }
+  return startSession(user, device);
 }
 
 /**
