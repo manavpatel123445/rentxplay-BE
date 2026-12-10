@@ -52,3 +52,8 @@ export function quote(
     totalPaise: rentPaise + serviceFeePaise + deliveryFeePaise + item.depositPaise,
   };
 }
+
+/** Kept from the owner's rent (data model: commission_paise). */
+export const COMMISSION_RATE = 0.05;
+
+export const commissionOf = (rentPaise: number) => Math.round(rentPaise * COMMISSION_RATE);

@@ -8,9 +8,11 @@ import { apiLimit } from "./middlewares/rate-limit.ts";
 import { webProxy } from "./middlewares/web-proxy.ts";
 import { adminRouter } from "./modules/admin/admin.routes.ts";
 import { authRouter } from "./modules/auth/auth.routes.ts";
+import { bookingsRouter } from "./modules/bookings/bookings.routes.ts";
 import { categoriesRouter } from "./modules/catalogue/categories.routes.ts";
 import { itemsRouter } from "./modules/items/items.routes.ts";
 import { uploadsRouter } from "./modules/uploads/uploads.routes.ts";
+import { addressesRouter } from "./modules/users/addresses.ts";
 import { meRouter } from "./modules/users/me.routes.ts";
 import { healthRouter } from "./routes/health.ts";
 
@@ -43,6 +45,8 @@ export function createApp() {
   api.use(categoriesRouter);
   api.use(uploadsRouter);
   api.use(itemsRouter);
+  api.use(addressesRouter);
+  api.use(bookingsRouter);
   api.use("/admin", adminRouter);
   app.use(env.apiBasePath, api);
 

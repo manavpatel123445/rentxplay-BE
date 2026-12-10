@@ -25,7 +25,7 @@ export const visible = {
  * Items with no owner block and no active booking in the rental [from, to). Blocks are
  * inclusive; bookings are [start, end), so the return day is free for the next renter.
  */
-function freeBetween(from: string, to: string): Prisma.ItemWhereInput {
+export function freeBetween(from: string, to: string): Prisma.ItemWhereInput {
   return {
     blocks: { none: { fromDate: { lt: toDbDate(to) }, toDate: { gte: toDbDate(from) } } },
     bookings: { none: { status: { in: ACTIVE_BOOKING }, startDate: { lt: toDbDate(to) }, endDate: { gt: toDbDate(from) } } },

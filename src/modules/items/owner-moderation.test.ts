@@ -520,3 +520,100 @@ describe("listing reports and admin user blocking", () => {
     expect((await prisma.user.findUniqueOrThrow({ where: { id: victim.id } })).blockedAt).toBeNull();
   });
 });
+
+describe("admin reports and user search", () => {
+  const reportList = z.object({
+    data: z.array(
+      z.object({
+        id: z.uuid(),
+        reason: z.enum(["scam", "wrong", "prohibited", "other"]),
+        details: z.string().nullable(),
+        createdAt: z.string(),
+        reporter: z.object({ id: z.uuid(), email: z.string(), name: z.string().nullable(), blocked: z.boolean() }),
+        item: z.object({ id: z.uuid(), slug: z.string(), title: z.string(), status: z.string(), ownerId: z.uuid(), deleted: z.boolean() }),
+      }),
+    ),
+    nextCursor: z.string().nullable(),
+  });
+  const userList = z.object({
+    data: z.array(
+      z.object({
+        id: z.uuid(),
+        email: z.string(),
+        role: z.enum(["user", "admin"]),
+        blocked: z.boolean(),
+        emailVerified: z.boolean(),
+        listingCount: z.number().int(),
+        reportsMade: z.number().int(),
+      }),
+    ),
+    nextCursor: z.string().nullable(),
+  });
+  const asAdmin = (path: string) => request(app).get(path).set("Authorization", `Bearer ${adminToken}`);
+
+  test("non-admins and anonymous callers can't read reports or users", async () => {
+    for (const path of ["/api/v1/admin/reports", `/api/v1/admin/items/${randomUUID()}/reports`, "/api/v1/admin/users"]) {
+      expect((await request(app).get(path)).status).toBe(401);
+      expect((await request(app).get(path).set("Authorization", `Bearer ${renterToken}`)).status).toBe(403);
+    }
+  });
+
+  test("reports: per listing and across all listings, newest first, filter by reason, paging", async () => {
+    const created = itemBody.parse(
+      (await request(app).post("/api/v1/items").set("Authorization", `Bearer ${ownerBToken}`).send(validListingPayload({ title: `Reported ${run}` }))).body,
+    );
+    await request(app).post(`/api/v1/admin/items/${created.id}/approve`).set("Authorization", `Bearer ${adminToken}`);
+    await request(app).post(`/api/v1/items/${created.id}/reports`).set("Authorization", `Bearer ${renterToken}`).send({ reason: "scam" });
+    await request(app)
+      .post(`/api/v1/items/${created.id}/reports`)
+      .set("Authorization", `Bearer ${ownerAToken}`)
+      .send({ reason: "other", details: "Same photos as another site." });
+
+    const forItem = reportList.parse((await asAdmin(`/api/v1/admin/items/${created.id}/reports`)).body);
+    expect(forItem.data.map((r) => r.reporter.id)).toEqual([ownerAId, renterId]);
+    expect(forItem.data[0]).toMatchObject({ reason: "other", details: "Same photos as another site.", item: { id: created.id, ownerId: ownerBId } });
+
+    const onlyScam = reportList.parse((await asAdmin(`/api/v1/admin/items/${created.id}/reports?reason=scam`)).body);
+    expect(onlyScam.data.map((r) => r.reporter.id)).toEqual([renterId]);
+
+    const firstPage = reportList.parse((await asAdmin(`/api/v1/admin/items/${created.id}/reports?limit=1`)).body);
+    expect(firstPage.data).toHaveLength(1);
+    const secondPage = reportList.parse((await asAdmin(`/api/v1/admin/items/${created.id}/reports?limit=1&cursor=${firstPage.nextCursor}`)).body);
+    expect(secondPage.data.map((r) => r.reporter.id)).toEqual([renterId]);
+    expect(secondPage.nextCursor).toBeNull();
+
+    const all = reportList.parse((await asAdmin("/api/v1/admin/reports?limit=50")).body);
+    expect(all.data.filter((r) => r.item.id === created.id)).toHaveLength(2);
+
+    expect((await asAdmin(`/api/v1/admin/items/${randomUUID()}/reports`)).status).toBe(404);
+    expect((await asAdmin("/api/v1/admin/items/not-a-uuid/reports")).status).toBe(404);
+    expect((await asAdmin("/api/v1/admin/reports?reason=spam")).status).toBe(400);
+  });
+
+  test("users: search by part of email, name or phone; filter blocked and role", async () => {
+    const phone = `+9198${run.replace(/\D/g, "").padEnd(8, "7").slice(0, 8)}`;
+    const found = await prisma.user.create({
+      data: { email: `test-mod-Findme-${run}@rentxplay.test`, name: `Priya Findable ${run}`, phone },
+    });
+    const byEmail = userList.parse((await asAdmin(`/api/v1/admin/users?q=findme-${run}`)).body);
+    expect(byEmail.data.map((u) => u.id)).toEqual([found.id]);
+    const byName = userList.parse((await asAdmin(`/api/v1/admin/users?q=${encodeURIComponent(`priya findable ${run}`)}`)).body);
+    expect(byName.data.map((u) => u.id)).toEqual([found.id]);
+    const byPhone = userList.parse((await asAdmin(`/api/v1/admin/users?q=${encodeURIComponent(phone.slice(3))}`)).body);
+    expect(byPhone.data.map((u) => u.id)).toContain(found.id);
+
+    await request(app).post(`/api/v1/admin/users/${found.id}/block`).set("Authorization", `Bearer ${adminToken}`);
+    const blocked = userList.parse((await asAdmin(`/api/v1/admin/users?q=findme-${run}&status=blocked`)).body);
+    expect(blocked.data[0]).toMatchObject({ id: found.id, blocked: true });
+    expect(userList.parse((await asAdmin(`/api/v1/admin/users?q=findme-${run}&status=active`)).body).data).toHaveLength(0);
+
+    const admins = userList.parse((await asAdmin(`/api/v1/admin/users?q=test-mod-admin-${run}&role=admin`)).body);
+    expect(admins.data.map((u) => u.id)).toEqual([adminId]);
+
+    await prisma.user.update({ where: { id: found.id }, data: { deletedAt: new Date() } });
+    expect(userList.parse((await asAdmin(`/api/v1/admin/users?q=findme-${run}`)).body).data).toHaveLength(0);
+
+    expect((await asAdmin("/api/v1/admin/users?q=a")).status).toBe(400);
+    expect((await asAdmin("/api/v1/admin/users?status=gone")).status).toBe(400);
+  });
+});

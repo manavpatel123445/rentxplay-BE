@@ -1,6 +1,6 @@
 # rentxplay-BE
 
-The RentXPlay API: Node.js + Express 5 + TypeScript. Express runtime with PostgreSQL through Prisma 7. Built so far: auth, `/me`, categories and item browsing. Bookings and payments come next.
+The RentXPlay API: Node.js + Express 5 + TypeScript. Express runtime with PostgreSQL through Prisma 7. Built so far: auth, `/me`, categories, item browsing, owner listings, admin moderation, and bookings up to payment. Payments come next.
 
 ## Run it
 
@@ -88,9 +88,16 @@ The API refuses to start with unsafe settings. `NODE_ENV` must be `development`,
 | POST | `/api/v1/items/:id/pause` · `/resume` | Owner: pause a `live` item or resume a `paused` item |
 | DELETE | `/api/v1/items/:id` | Owner: soft-delete (refused if active bookings exist) |
 | GET / POST / DELETE | `/api/v1/items/:id/blocks` | Owner: list, create, or delete manual blocked date ranges |
+| GET / POST / DELETE | `/api/v1/me/addresses` | Saved delivery addresses (up to 10) |
+| POST | `/api/v1/bookings` | Verified user: request a booking `{ itemId, from, to, handover, addressId? }` |
+| GET | `/api/v1/me/bookings` | My bookings: `?role=renter\|owner&tab=…` → `{ data, nextCursor }` |
+| GET | `/api/v1/bookings/:id` | Renter or owner: detail with price, timeline and `allowedActions` |
+| POST | `/api/v1/bookings/:id/approve` · `/reject` · `/cancel` | Owner approves or declines; either side cancels before payment |
 | GET | `/api/v1/admin/items` | Admin: moderation queue (`?status=pending_review`, oldest first) |
 | POST | `/api/v1/admin/items/:id/approve` · `/reject` | Admin: approve (`live`) or reject (`{ reason }`) a listing |
 | POST | `/api/v1/admin/users/:id/block` · `/unblock` | Admin: block (revokes sessions, pauses `live` items, cancels open requests) or unblock a user |
+| GET | `/api/v1/admin/reports` · `/api/v1/admin/items/:id/reports` | Admin: listing reports, newest first (`?reason=`) |
+| GET | `/api/v1/admin/users?q=` | Admin: find accounts by part of email, name or phone (`?status=blocked`, `?role=admin`) |
 
 Every `/api/v1` route is rate limited (600 per minute per IP, 100 per minute per logged-in user, tighter on auth, search and quote): see [Rate limits](docs/02-api-design.md#rate-limits). Over a limit → `429 RATE_LIMITED` with `Retry-After`.
 
@@ -128,4 +135,4 @@ It creates throwaway `postman-…@rentxplay.test` accounts. Re-running within 15
 - [API design](docs/02-api-design.md): conventions, every endpoint by module, payments and webhooks, real-time events, background jobs, build order
 - [Load test and scaling](docs/03-load-and-scaling.md): measured capacity per endpoint, the login bottleneck, and the scaling plan
 
-Planned next: owner listings (create, edit, photos, blocked dates), then bookings and payments under `/api/v1`.
+Planned next: payments (Razorpay), then pickup, return and completion of bookings.

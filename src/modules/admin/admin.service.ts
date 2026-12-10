@@ -7,7 +7,7 @@ import { decodeCursor, encodeCursor } from "../../lib/pagination.ts";
 import { isUuid } from "../../lib/validate.ts";
 import { itemNotFound } from "../items/items.service.ts";
 import { listingBaseSelect, toListingBase } from "../items/owner-items.service.ts";
-import type { AdminItemsQuery } from "./admin.schemas.ts";
+import type { AdminItemsQuery, AdminReportsQuery, AdminUsersQuery } from "./admin.schemas.ts";
 import { itemApprovedMessage, itemRejectedMessage } from "./emails.ts";
 
 const userNotFound = () => new HttpError(404, "NOT_FOUND", "User not found.");
@@ -185,4 +185,137 @@ export async function unblockUser(targetUserId: string) {
     });
     return { id: saved.id, blocked: false, blockedAt: null };
   });
+}
+
+// ── Reports ──────────────────────────────────────────────────────────────────
+
+const reportSelect = {
+  id: true,
+  reason: true,
+  details: true,
+  createdAt: true,
+  reporter: { select: { id: true, email: true, name: true, blockedAt: true } },
+  item: { select: { id: true, slug: true, title: true, status: true, deletedAt: true, ownerId: true } },
+} satisfies Prisma.ItemReportSelect;
+
+type ReportRow = Prisma.ItemReportGetPayload<{ select: typeof reportSelect }>;
+
+function toAdminReport(row: ReportRow) {
+  return {
+    id: row.id,
+    reason: row.reason,
+    details: row.details,
+    createdAt: row.createdAt.toISOString(),
+    reporter: { id: row.reporter.id, email: row.reporter.email, name: row.reporter.name, blocked: row.reporter.blockedAt !== null },
+    item: {
+      id: row.item.id,
+      slug: row.item.slug,
+      title: row.item.title,
+      status: row.item.status,
+      ownerId: row.item.ownerId,
+      deleted: row.item.deletedAt !== null,
+    },
+  };
+}
+
+async function pageOfReports(where: Prisma.ItemReportWhereInput, query: AdminReportsQuery) {
+  const offset = decodeCursor(query.cursor);
+  const rows = await prisma.itemReport.findMany({
+    where: { ...where, ...(query.reason && { reason: query.reason }) },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    skip: offset,
+    take: query.limit + 1,
+    select: reportSelect,
+  });
+  return {
+    data: rows.slice(0, query.limit).map(toAdminReport),
+    nextCursor: rows.length > query.limit ? encodeCursor(offset + query.limit) : null,
+  };
+}
+
+/** GET /admin/reports: every report, newest first, with its listing and reporter. */
+export function listAdminReports(query: AdminReportsQuery) {
+  return pageOfReports({}, query);
+}
+
+/** GET /admin/items/:id/reports: the reports on one listing (deleted listings included). */
+export async function listItemReports(itemId: string, query: AdminReportsQuery) {
+  if (!isUuid(itemId)) throw itemNotFound();
+  const item = await prisma.item.findUnique({ where: { id: itemId }, select: { id: true } });
+  if (!item) throw itemNotFound();
+  return pageOfReports({ itemId }, query);
+}
+
+// ── Users ────────────────────────────────────────────────────────────────────
+
+const adminUserSelect = {
+  id: true,
+  email: true,
+  name: true,
+  phone: true,
+  role: true,
+  area: true,
+  kycStatus: true,
+  strikes: true,
+  emailVerifiedAt: true,
+  phoneVerifiedAt: true,
+  googleSub: true,
+  blockedAt: true,
+  createdAt: true,
+  _count: { select: { items: { where: { deletedAt: null } }, itemReports: true } },
+} satisfies Prisma.UserSelect;
+
+type AdminUserRow = Prisma.UserGetPayload<{ select: typeof adminUserSelect }>;
+
+function toAdminUser(user: AdminUserRow) {
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    phone: user.phone,
+    role: user.role,
+    area: user.area,
+    kycStatus: user.kycStatus,
+    strikes: user.strikes,
+    emailVerified: user.emailVerifiedAt !== null,
+    phoneVerified: user.phoneVerifiedAt !== null,
+    googleConnected: user.googleSub !== null,
+    blocked: user.blockedAt !== null,
+    blockedAt: user.blockedAt?.toISOString() ?? null,
+    createdAt: user.createdAt.toISOString(),
+    listingCount: user._count.items,
+    reportsMade: user._count.itemReports,
+  };
+}
+
+/**
+ * GET /admin/users: newest accounts first; `q` matches part of the email, name or phone (any case).
+ * Deleted accounts are left out.
+ */
+export async function listAdminUsers(query: AdminUsersQuery) {
+  const offset = decodeCursor(query.cursor);
+  const where: Prisma.UserWhereInput = {
+    deletedAt: null,
+    ...(query.status === "blocked" && { blockedAt: { not: null } }),
+    ...(query.status === "active" && { blockedAt: null }),
+    ...(query.role && { role: query.role }),
+    ...(query.q && {
+      OR: [
+        { email: { contains: query.q, mode: "insensitive" } },
+        { name: { contains: query.q, mode: "insensitive" } },
+        { phone: { contains: query.q.replace(/[\s-]/g, "") } },
+      ],
+    }),
+  };
+  const rows = await prisma.user.findMany({
+    where,
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    skip: offset,
+    take: query.limit + 1,
+    select: adminUserSelect,
+  });
+  return {
+    data: rows.slice(0, query.limit).map(toAdminUser),
+    nextCursor: rows.length > query.limit ? encodeCursor(offset + query.limit) : null,
+  };
 }
