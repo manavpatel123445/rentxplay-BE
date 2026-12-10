@@ -15,3 +15,4 @@ src/generated/
 # Local secrets: Google OAuth client JSON (contains a client secret) and anything else in secrets/.
 secrets/
 client_secret_*.json
+.neon

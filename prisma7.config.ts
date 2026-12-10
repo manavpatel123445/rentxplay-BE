@@ -10,7 +10,9 @@ export default defineConfig({
     seed: "node prisma/seed.ts",
   },
   datasource: {
-    // Migrations need a direct connection; on Supabase the pooled URL (DATABASE_URL) can't run them.
-    url: process.env["DIRECT_URL"] ?? process.env["DATABASE_URL"],
+    // Migrations need a direct connection; the pooled URL (DATABASE_URL) can't run them. Neon names
+    // it DATABASE_URL_UNPOOLED (from .env.neon), Supabase DIRECT_URL. Neon's comes first, so loading
+    // .env.neon on top of a local .env never migrates the local database by mistake.
+    url: process.env["DATABASE_URL_UNPOOLED"] ?? process.env["DIRECT_URL"] ?? process.env["DATABASE_URL"],
   },
 });

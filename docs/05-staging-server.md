@@ -179,3 +179,27 @@ cd /srv/rentxplay-api && git pull && npm ci && npm run build && npm run db:deplo
 | Login test plan | `docs/04-login-test-plan.md` | tick the open items |
 
 Monitoring: `pm2 monit` (CPU/memory per process). For alerts later, add an uptime check on `/health/ready`.
+
+## Free alternative: Render + Neon (current staging)
+
+Staging runs for free on **Render** (API, Singapore) with **Neon** Postgres (project `cool-night-67907215`, Singapore, branch `production`). Keep the API and the database in the same region: one booking request runs about ten queries in a row.
+
+**Render web service** (New → Web Service, repo `rentxplay-BE`, branch `dev`, region Singapore, instance Free):
+
+| Setting | Value |
+| --- | --- |
+| Build command | `npm ci --include=dev && npm run build && npx prisma migrate deploy` |
+| Start command | `npm start` |
+| Health check path | `/health` (`/health/ready` can fail for a moment while Neon wakes from idle) |
+
+`--include=dev` is needed because `NODE_ENV=production` would make npm skip TypeScript and the Prisma CLI. Migrations run in the build because Render's pre-deploy step is a paid feature; they use `DATABASE_URL_UNPOOLED` (see `prisma7.config.ts`).
+
+**Environment** (Render → Environment; never commit or paste the values): `NODE_VERSION=24`, `NODE_ENV=production`, `TRUST_PROXY` (see below), `API_BASE_PATH=/api/v1`, `DATABASE_URL` (Neon, pooled), `DATABASE_URL_UNPOOLED` (Neon, direct), `JWT_ACCESS_SECRET` (new, `openssl rand -base64 48`), `BCRYPT_COST=12`, `CORS_ORIGINS` and `WEB_APP_URL` (the staging website, `https://`), `WEB_PROXY_SECRET`, `MEDIA_BASE_URL` and the `CLOUDINARY_*` keys, `GOOGLE_CLIENT_IDS`, `GOOGLE_CLIENT_SECRET`, `RESEND_API_KEY`. Render sets `PORT`.
+
+- **No `SMTP_*` on the free plan:** Render blocks outbound SMTP on free services, and with `SMTP_HOST` set the API would try it first. Resend sends over HTTPS. Without a verified domain Resend delivers only to the Resend account's own address.
+- **`TRUST_PROXY`:** must make the API see each visitor's real IP, or every visitor shares one rate-limit bucket. Check after each change: sign up a throwaway account, then `GET /api/v1/me/sessions` must show your own public IP (not `::1` or a Cloudflare address), and sending a fake `X-Forwarded-For` must not change it.
+- **Sleeping:** free services sleep after 15 minutes without traffic. A free uptime monitor calling `/health` every 10 minutes keeps it awake (one always-on service fits the 750 free hours a month).
+
+**Neon:** connection strings come from `neon env pull --file .env.neon -s postgres` (git-ignored); `.neon` links the folder to the project. Never pull into `.env`, which points at the local database used by tests. Run a command against staging with `set -a && . ./.env.neon && set +a` first (migrations then use Neon's direct URL).
+
+**Seeding staging** (optional demo data): `SEED_ALLOW_REMOTE=yes` plus a strong `SEED_PASSWORD` that differs from the local one, because the demo admin account is reachable on the internet.
