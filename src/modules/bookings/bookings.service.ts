@@ -14,7 +14,7 @@ import { prisma } from "../../lib/db.ts";
 import { addDays, fromDbDate, toDbDate, todayInKolkata } from "../../lib/dates.ts";
 import { HttpError } from "../../lib/http-error.ts";
 import { type Email, sendEmail } from "../../lib/mailer.ts";
-import { decodeCursor, encodeCursor } from "../../lib/pagination.ts";
+import { orderByKeys, pageOf, type SortKey, whereAfter } from "../../lib/pagination.ts";
 import { commissionOf } from "../../lib/pricing.ts";
 import { isUuid } from "../../lib/validate.ts";
 import { byIdOrSlug, freeBetween, itemNotFound, mediaUrl, quoteItem, visible } from "../items/items.service.ts";
@@ -94,8 +94,9 @@ function toSummary(row: SummaryRow, viewerId: string) {
     code: row.code,
     role,
     status: row.status,
-    startDate: fromDbDate(row.startDate),
-    endDate: fromDbDate(row.endDate),
+    /** Same names as the request body, the quote and availability. */
+    from: fromDbDate(row.startDate),
+    to: fromDbDate(row.endDate),
     days: row.days,
     handover: row.handover,
     totalPaise: row.totalPaise,
@@ -253,24 +254,25 @@ export async function getBooking(id: string, viewerId: string) {
   return toDetail(row, viewerId);
 }
 
+const MY_BOOKINGS_ORDER = [
+  { field: "createdAt", dir: "desc", type: "date" },
+  { field: "id", dir: "desc", type: "uuid" },
+] as const satisfies readonly SortKey[];
+
 export async function listMyBookings(userId: string, query: MyBookingsQuery) {
   const side: Prisma.BookingWhereInput = query.role === "owner" ? { ownerId: userId } : { renterId: userId };
   await expireStaleBookings(side);
   const tabs: Record<string, readonly BookingStatus[]> = TABS[query.role];
   const statuses = query.tab === undefined ? undefined : tabs[query.tab];
-  const offset = decodeCursor(query.cursor);
+  const after = whereAfter<Prisma.BookingWhereInput>(MY_BOOKINGS_ORDER, query.cursor);
   const rows = await prisma.booking.findMany({
-    where: { ...side, ...(statuses && { status: { in: [...statuses] } }) },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    skip: offset,
+    where: { ...side, ...(statuses && { status: { in: [...statuses] } }), ...(after && { AND: [after] }) },
+    orderBy: orderByKeys(MY_BOOKINGS_ORDER),
     take: query.limit + 1,
-    select: summarySelect,
+    select: { ...summarySelect, createdAt: true },
   });
-  const more = rows.length > query.limit;
-  return {
-    data: rows.slice(0, query.limit).map((row) => toSummary(row, userId)),
-    nextCursor: more ? encodeCursor(offset + query.limit) : null,
-  };
+  const { page, nextCursor } = pageOf(MY_BOOKINGS_ORDER, rows, query.limit);
+  return { data: page.map((row) => toSummary(row, userId)), nextCursor };
 }
 
 // ── Request ───────────────────────────────────────────────────────────────

@@ -5,7 +5,7 @@ import { prisma } from "../../lib/db.ts";
 import { addDays, daysBetween, fromDbDate, toDbDate } from "../../lib/dates.ts";
 import { coarse, distanceKm } from "../../lib/geo.ts";
 import { HttpError } from "../../lib/http-error.ts";
-import { decodeCursor, encodeCursor } from "../../lib/pagination.ts";
+import { orderByKeys, pageOf, type SortKey, whereAfter } from "../../lib/pagination.ts";
 import { type PriceTiers, quote, rentFor } from "../../lib/pricing.ts";
 import { isUuid } from "../../lib/validate.ts";
 import type { QuoteInput, SearchQuery } from "./items.schemas.ts";
@@ -85,23 +85,25 @@ function toCard(item: CardRow) {
   };
 }
 
-const ORDER: Record<SearchQuery["sort"], Prisma.ItemOrderByWithRelationInput[]> = {
-  recommended: [
-    { popular: "desc" },
-    { ratingAvg: { sort: "desc", nulls: "last" } },
-    { ratingCount: "desc" },
-    { createdAt: "desc" },
-    { id: "asc" },
-  ],
-  price: [{ price1dPaise: "asc" }, { id: "asc" }],
-  rating: [{ ratingAvg: { sort: "desc", nulls: "last" } }, { ratingCount: "desc" }, { id: "asc" }],
-  newest: [{ createdAt: "desc" }, { id: "asc" }],
+const RATING: readonly SortKey[] = [
+  { field: "ratingAvg", dir: "desc", type: "decimal", nullsLast: true },
+  { field: "ratingCount", dir: "desc", type: "number" },
+];
+const ID: SortKey = { field: "id", dir: "asc", type: "uuid" };
+
+/** Each sort ends with the id so the order is total and the keyset cursor is exact. */
+const ORDER: Record<SearchQuery["sort"], readonly SortKey[]> = {
+  recommended: [{ field: "popular", dir: "desc", type: "boolean" }, ...RATING, { field: "createdAt", dir: "desc", type: "date" }, ID],
+  price: [{ field: "price1dPaise", dir: "asc", type: "number" }, ID],
+  rating: [...RATING, ID],
+  newest: [{ field: "createdAt", dir: "desc", type: "date" }, ID],
 };
 
 export async function searchItems(query: SearchQuery) {
   const filters: Prisma.ItemWhereInput[] = [visible];
 
-  // Every word must appear in the title or description. Phase 2: Postgres full-text with a GIN index.
+  // Every word must appear in the title or description. Trigram indexes (pg_trgm) serve these ILIKEs;
+  // Phase 2: Postgres full-text search for ranking and word stems.
   for (const word of (query.q ?? "").split(/\s+/).filter(Boolean).slice(0, 5)) {
     // Prisma passes `contains` to LIKE as is, so % and _ would act as wildcards. Match them literally.
     const literal = word.replace(/[\\%_]/g, (char) => `\\${char}`);
@@ -111,7 +113,8 @@ export async function searchItems(query: SearchQuery) {
   }
   if (query.group) filters.push({ category: { group: { slug: query.group } } });
   if (query.category) filters.push({ category: { slug: query.category } });
-  if (query.area) filters.push({ area: { equals: query.area, mode: "insensitive" } });
+  // `area` is citext: plain equality ignores case and uses items_area_idx (ILIKE could not).
+  if (query.area) filters.push({ area: query.area });
   if (query.delivery !== undefined) filters.push({ deliveryFeePaise: query.delivery ? { not: null } : null });
   if (query.maxPricePaise !== undefined) filters.push({ price1dPaise: { lte: query.maxPricePaise } });
 
@@ -121,19 +124,19 @@ export async function searchItems(query: SearchQuery) {
     filters.push(freeBetween(query.from, query.to), { minDays: { lte: days }, maxDays: { gte: days } });
   }
 
-  const offset = decodeCursor(query.cursor);
+  const keys = ORDER[query.sort];
+  const after = whereAfter<Prisma.ItemWhereInput>(keys, query.cursor);
   const rows = await prisma.item.findMany({
-    where: { AND: filters },
-    orderBy: ORDER[query.sort],
-    skip: offset,
+    where: { AND: after ? [...filters, after] : filters },
+    orderBy: orderByKeys(keys),
     take: query.limit + 1,
-    select: cardSelect,
+    select: { ...cardSelect, createdAt: true },
   });
 
-  const page = rows.slice(0, query.limit);
+  const { page, nextCursor } = pageOf(keys, rows, query.limit);
   return {
     data: page.map((item) => ({ ...toCard(item), ...(days !== undefined && { quote: rentFor(pricesOf(item), days) }) })),
-    nextCursor: rows.length > query.limit ? encodeCursor(offset + query.limit) : null,
+    nextCursor,
   };
 }
 

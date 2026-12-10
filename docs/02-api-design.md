@@ -59,11 +59,11 @@ Every new endpoint follows these, so a client that has used one resource can gue
 - **Status codes:** `201` with the new object when something is created, `200` with the object otherwise (including a repeated `POST /bookings`), `204` with no body after a delete, `202` when the work happens later (emails).
 - **Lists:** never `404`. No matches is `200` with `"data": []`. `404` is only for one resource that doesn't exist or that you may not see.
 - **Sensible defaults:** `limit` 20, newest first, and an obvious value for anything the client leaves out.
-- **Same names everywhere:** `camelCase`, no abbreviations (`description`, not `desc`), money always in `…Paise`.
+- **Same names everywhere:** `camelCase`, no abbreviations (`description`, not `desc`), money always in `…Paise`, rental dates always `from` and `to` (requests, quotes, availability, blocks and bookings). The only short names are the standard ones: `q` for search text and `lat`/`lng`.
 
 Two choices that differ from the usual textbook pattern:
 
-- **Cursor pagination, not page numbers.** Listings and bookings change while someone scrolls, and page numbers then skip or repeat rows; a cursor doesn't. Where a screen needs a count, the response adds `total`.
+- **An opaque `cursor`, not page numbers.** Clients only pass back the `nextCursor` they were given, so the server can change how paging works without breaking them. The cursor holds the last row's sort values (a keyset, `src/lib/pagination.ts`), so deep pages stay fast and a row added or removed while someone scrolls is never shown twice or skipped. A cursor from another sort or an old offset cursor is a `400` on `cursor`. Where a screen needs a count, the response adds `total`.
 - **One `sort` value** (`sort=price`) instead of `sortBy` + `sortOrder`, because each sort has only one direction people want.
 
 ## Auth — MVP (FR-01, FR-02)
@@ -302,7 +302,7 @@ The upload, pickup, return, complete and review endpoints are **designed, not bu
 { "itemId": "…", "from": "2026-12-10", "to": "2026-12-13", "handover": "delivery", "addressId": "…" }
 
 // 201 response: the same shape as GET /bookings/:id
-{ "id": "…", "code": "RX-7KQ2MP", "role": "renter", "status": "requested", "startDate": "2026-12-10", "endDate": "2026-12-13",
+{ "id": "…", "code": "RX-7KQ2MP", "role": "renter", "status": "requested", "from": "2026-12-10", "to": "2026-12-13",
   "days": 3, "handover": "delivery", "totalPaise": 642000, "payoutPaise": null, "expiresAt": "2026-12-02T10:00:00.000Z",
   "item": { "id": "…", "slug": "…", "title": "…", "area": "Satellite", "coverPhotoUrl": "…" },
   "otherParty": { "id": "…", "name": "Owner", "phone": null },
@@ -373,7 +373,7 @@ Then:
 
 - **Pickup:** saves your photos. When both sides have pickup photos, `paid → picked_up` and `pickedUpAt` is set.
 - **Return:** allowed while `picked_up`; the renter can still add photos while `returned` (until completed). The renter's photos are kept as evidence. The owner's confirmation moves `picked_up → returned` and sets `returnedAt`. The owner is the one who gets the item back, so the renter can't close it alone.
-- **Late fee:** if the return day (Asia/Kolkata) is after `endDate`, `lateFeePaise` = 1.5 × the 1-day rate × extra days, at most the deposit. Days are counted to the **earlier** of the two sides' return photos, so an owner who confirms late can't add days.
+- **Late fee:** if the return day (Asia/Kolkata) is after the booking's `to` date, `lateFeePaise` = 1.5 × the 1-day rate × extra days, at most the deposit. Days are counted to the **earlier** of the two sides' return photos, so an owner who confirms late can't add days.
 - **Repeats:** confirming a stage you've already confirmed returns `200` with the booking unchanged, so a retry on a bad network is safe. New photos are ignored.
 
 **3. Complete.** `POST /bookings/:id/complete`, owner only, no body, `returned → completed` → `200` with the booking. The deposit minus `lateFeePaise` is queued for refund (with payments). If the owner does nothing and nobody opens a dispute within 48 h of `returnedAt`, the expiry sweep completes it.
@@ -447,7 +447,7 @@ Designed, not built. Uses the `reviews` table as it is.
 
 ```json
 { "data": [{ "id": "…", "rating": 5, "text": "…", "about": "owner", "createdAt": "…", "author": { "name": "Priya S." } }],
-  "nextCursor": null, "total": 31, "averageRating": 4.8 }
+  "nextCursor": null, "total": 31, "rating": 4.8 }
 ```
 
 Authors show as first name and last initial only. The item's `rating` and `reviewCount` in search and detail come from these visible renter reviews.
@@ -480,7 +480,7 @@ All under `/admin`, role `admin` only.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/admin/stats` | Counts of users, live listings, bookings by status, revenue |
-| GET | `/admin/items?status=pending_review` | Moderation queue |
+| GET | `/admin/items?status=pending_review` | Moderation queue, oldest first (first come, first reviewed) |
 | POST | `/admin/items/:id/approve` · `/reject` | `{ "reason" }` on reject |
 | GET | `/admin/kyc?status=pending` · POST `/admin/kyc/:userId/approve` · `/reject` | Mock KYC |
 | GET | `/admin/disputes?status=open` · POST `/admin/disputes/:id/resolve` | `{ "ownerKeepsPaise", "note" }` → booking `completed`, refund the rest |

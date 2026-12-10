@@ -322,6 +322,33 @@ describe("GET /api/v1/items", () => {
     expect(second.nextCursor).toBeNull();
   });
 
+  test("every sort pages one row at a time in the same order as one big page", async () => {
+    for (const sort of ["recommended", "price", "rating", "newest"]) {
+      const all = titlesOf(await search({ sort }));
+      const paged: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const page = pageBody.parse((await search({ sort, limit: 1, ...(cursor && { cursor }) })).body);
+        paged.push(...page.data.map((item) => item.title));
+        cursor = page.nextCursor;
+      } while (cursor);
+      expect(paged).toEqual(all);
+    }
+  });
+
+  test("a listing added between pages is never repeated or skipped", async () => {
+    const first = pageBody.parse((await search({ sort: "price", limit: 1 })).body);
+    expect(first.data.map((item) => item.title)).toEqual(["Beta tent"]);
+    // Cheaper than Beta, so it sorts before the cursor: an offset would have shown Beta again.
+    await prisma.item.update({ where: { id: ids.paused }, data: { status: "live" } });
+    try {
+      const second = pageBody.parse((await search({ sort: "price", limit: 5, cursor: first.nextCursor ?? "" })).body);
+      expect(second.data.map((item) => item.title)).toEqual(["Alpha camera"]);
+    } finally {
+      await prisma.item.update({ where: { id: ids.paused }, data: { status: "paused" } });
+    }
+  });
+
   test("400 with a message per field for bad filters", async () => {
     const cases: [Record<string, string | number>, string, string][] = [
       [{ from: day(3) }, "to", "Pick both dates, or neither."],
@@ -331,6 +358,13 @@ describe("GET /api/v1/items", () => {
       [{ sort: "distance" }, "sort", "Sort by recommended, price, rating, newest."],
       [{ limit: 51 }, "limit", "Ask for at most 50."],
       [{ cursor: "not-a-cursor" }, "cursor", "This page link no longer works. Start the search again."],
+      // An old offset cursor, and a price cursor sent with another sort.
+      [{ cursor: Buffer.from('{"o":20}').toString("base64url") }, "cursor", "This page link no longer works. Start the search again."],
+      [
+        { sort: "newest", cursor: Buffer.from(`{"k":[30000,"${randomUUID()}"]}`).toString("base64url") },
+        "cursor",
+        "This page link no longer works. Start the search again.",
+      ],
     ];
     for (const [params, field, message] of cases) {
       const res = await search(params);

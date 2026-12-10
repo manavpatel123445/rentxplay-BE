@@ -275,7 +275,8 @@ model Item {
   deliveryRadiusKm   Int?          @map("delivery_radius_km")
   minDays            Int           @default(1) @map("min_days")
   maxDays            Int           @default(30) @map("max_days")
-  area               String
+  /// Case-insensitive (citext), so `area = $1` matches any case and still uses the index.
+  area               String        @db.Citext
   /// Exact point; never returned by the public API.
   lat                Float
   lng                Float
@@ -300,6 +301,12 @@ model Item {
   @@index([categoryId, status])
   @@index([ownerId])
   @@index([area])
+  /// Search sorted by price or newest with no category picked: rows come out already in order.
+  @@index([status, price1dPaise, id])
+  @@index([status, createdAt(sort: Desc), id])
+  /// Trigram indexes (pg_trgm) so `ILIKE '%word%'` search doesn't scan every listing.
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "items_title_trgm_idx")
+  @@index([description(ops: raw("gin_trgm_ops"))], type: Gin, map: "items_description_trgm_idx")
   @@map("items")
 }
 
@@ -559,5 +566,7 @@ model ItemReport {
 
   @@unique([itemId, reporterId])
   @@index([itemId, createdAt(sort: Desc)])
+  /// Admin users list counts each user's reports.
+  @@index([reporterId])
   @@map("item_reports")
 }

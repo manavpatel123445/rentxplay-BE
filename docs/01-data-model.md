@@ -163,7 +163,7 @@ OTP codes, rate-limit counters and login attempt counts live in **Redis** with T
 | `delivery_fee_paise` | int, null | Null = pickup only |
 | `delivery_radius_km` | int, null | Required when delivery is offered |
 | `min_days`, `max_days` | int | 1–30 |
-| `area` | text | Neighbourhood shown publicly |
+| `area` | citext | Neighbourhood shown publicly; matched in any case |
 | `lat`, `lng` | double precision | Exact point, never returned to the public API; used for distance |
 | `pickup_instructions` | text, null | Shown only after payment |
 | `status` | `item_status` | Starts as `pending_review` on create; becomes `live` after admin approval |
@@ -305,6 +305,9 @@ Owner-blocked dates live in another table, so the exclusion constraint cannot se
 | --- | --- |
 | `items (category_id, status) WHERE deleted_at IS NULL` | Category browse |
 | `items (area)` | MVP area filter and sort |
+| `items USING gin (title gin_trgm_ops)`, `(description gin_trgm_ops)` | Word search (`ILIKE '%word%'`) |
+| `items (status, price_1d_paise, id)`, `(status, created_at DESC, id)` | Search sorted by price or newest across all categories |
+| `item_reports (reporter_id)` | Reports made, in the admin users list |
 | Phase 2: `items USING gist (location)`, `USING gin (to_tsvector(…))` | Nearby and full-text search, added with PostGIS |
 | `items (owner_id)` | "My listings" |
 | `item_blocks (item_id, from_date)` | Availability checks |
@@ -341,7 +344,8 @@ Every change goes through one function, `transitionBooking(bookingId, toStatus, 
 ## Prisma notes
 
 - The `citext` and `btree_gist` extensions, the exclusion constraint and the `CHECK`s are hand-written at the top and bottom of the init migration (`prisma migrate dev --create-only`, then edit). A follow-up `migrate dev` produced an empty migration, so Prisma sees no drift.
-- Supabase needs `btree_gist`, `citext` and `pgcrypto` enabled (plus `postgis` in Phase 2). Row-level security is on for every table with no policies (migration `20261201090000_enable_row_level_security`), so Supabase's public Data API can't read anything; the API connects as the tables' owner and is not affected. **Every new table's migration must enable RLS too.**
+- Search indexes (migration `20261210062506_search_indexes`): `items.area` is citext so the area filter is a plain `=` that ignores case and uses its index; `pg_trgm` GIN indexes on `title` and `description` serve the `ILIKE '%word%'` search (words of three or more letters); `(status, price_1d_paise, id)` and `(status, created_at DESC, id)` return live items already sorted; `item_reports(reporter_id)` serves the admin users list.
+- Supabase needs `btree_gist`, `citext`, `pgcrypto` and `pg_trgm` enabled (plus `postgis` in Phase 2). Row-level security is on for every table with no policies (migration `20261201090000_enable_row_level_security`), so Supabase's public Data API can't read anything; the API connects as the tables' owner and is not affected. **Every new table's migration must enable RLS too.**
 - `prisma/seed.ts` refuses `NODE_ENV=production` and any non-local database unless `SEED_ALLOW_REMOTE=yes`.
 - Two URLs: `DATABASE_URL` (pooled, port 6543, `?pgbouncer=true`) and `DIRECT_URL` (port 5432, migrations).
 

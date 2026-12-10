@@ -5,7 +5,7 @@ import type { BookingStatus, ItemStatus } from "../../generated/prisma/enums.ts"
 import { prisma } from "../../lib/db.ts";
 import { fromDbDate, toDbDate } from "../../lib/dates.ts";
 import { HttpError } from "../../lib/http-error.ts";
-import { decodeCursor, encodeCursor } from "../../lib/pagination.ts";
+import { orderByKeys, pageOf, type SortKey, whereAfter } from "../../lib/pagination.ts";
 import { isUuid } from "../../lib/validate.ts";
 import { isOwnedItemPhotoKey, isValidItemPhotoKey } from "../uploads/uploads.service.ts";
 import type {
@@ -202,21 +202,22 @@ function isUniqueViolationOn(error: unknown, constraintPart: string): boolean {
 
 // ── Owner CRUD ─────────────────────────────────────────────────────────────
 
+const MY_ITEMS_ORDER = [
+  { field: "createdAt", dir: "desc", type: "date" },
+  { field: "id", dir: "asc", type: "uuid" },
+] as const satisfies readonly SortKey[];
+
 export async function getMyItems(userId: string, query: MeItemsQuery) {
-  const offset = decodeCursor(query.cursor);
+  const after = whereAfter<Prisma.ItemWhereInput>(MY_ITEMS_ORDER, query.cursor);
   const rows = await prisma.item.findMany({
-    where: { ownerId: userId, deletedAt: null },
-    orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-    skip: offset,
+    where: { ownerId: userId, deletedAt: null, ...(after && { AND: [after] }) },
+    orderBy: orderByKeys(MY_ITEMS_ORDER),
     take: query.limit + 1,
-    select: ownerItemSelect,
+    select: { ...ownerItemSelect, createdAt: true },
   });
 
-  const page = rows.slice(0, query.limit);
-  return {
-    data: page.map(toOwnerItem),
-    nextCursor: rows.length > query.limit ? encodeCursor(offset + query.limit) : null,
-  };
+  const { page, nextCursor } = pageOf(MY_ITEMS_ORDER, rows, query.limit);
+  return { data: page.map(toOwnerItem), nextCursor };
 }
 
 export async function createItem(userId: string, input: CreateItemInput) {

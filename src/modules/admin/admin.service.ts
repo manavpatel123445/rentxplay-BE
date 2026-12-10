@@ -3,7 +3,7 @@ import { runInBackground } from "../../lib/background.ts";
 import { prisma } from "../../lib/db.ts";
 import { HttpError } from "../../lib/http-error.ts";
 import { sendEmail } from "../../lib/mailer.ts";
-import { decodeCursor, encodeCursor } from "../../lib/pagination.ts";
+import { orderByKeys, pageOf, type SortKey, whereAfter } from "../../lib/pagination.ts";
 import { isUuid } from "../../lib/validate.ts";
 import { itemNotFound } from "../items/items.service.ts";
 import { listingBaseSelect, toListingBase } from "../items/owner-items.service.ts";
@@ -64,21 +64,27 @@ async function lockActiveUser<T extends Prisma.UserSelect>(tx: Prisma.Transactio
   return user;
 }
 
+/** The moderation queue is oldest first. */
+const QUEUE_ORDER = [
+  { field: "createdAt", dir: "asc", type: "date" },
+  { field: "id", dir: "asc", type: "uuid" },
+] as const satisfies readonly SortKey[];
+const NEWEST_FIRST = [
+  { field: "createdAt", dir: "desc", type: "date" },
+  { field: "id", dir: "desc", type: "uuid" },
+] as const satisfies readonly SortKey[];
+
 export async function listAdminItems(query: AdminItemsQuery) {
-  const offset = decodeCursor(query.cursor);
+  const after = whereAfter<Prisma.ItemWhereInput>(QUEUE_ORDER, query.cursor);
   const rows = await prisma.item.findMany({
-    where: { status: query.status, deletedAt: null },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    skip: offset,
+    where: { status: query.status, deletedAt: null, ...(after && { AND: [after] }) },
+    orderBy: orderByKeys(QUEUE_ORDER),
     take: query.limit + 1,
-    select: adminItemSelect,
+    select: { ...adminItemSelect, createdAt: true },
   });
 
-  const page = rows.slice(0, query.limit);
-  return {
-    data: page.map(toAdminItem),
-    nextCursor: rows.length > query.limit ? encodeCursor(offset + query.limit) : null,
-  };
+  const { page, nextCursor } = pageOf(QUEUE_ORDER, rows, query.limit);
+  return { data: page.map(toAdminItem), nextCursor };
 }
 
 export async function approveItem(id: string) {
@@ -219,18 +225,15 @@ function toAdminReport(row: ReportRow) {
 }
 
 async function pageOfReports(where: Prisma.ItemReportWhereInput, query: AdminReportsQuery) {
-  const offset = decodeCursor(query.cursor);
+  const after = whereAfter<Prisma.ItemReportWhereInput>(NEWEST_FIRST, query.cursor);
   const rows = await prisma.itemReport.findMany({
-    where: { ...where, ...(query.reason && { reason: query.reason }) },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    skip: offset,
+    where: { ...where, ...(query.reason && { reason: query.reason }), ...(after && { AND: [after] }) },
+    orderBy: orderByKeys(NEWEST_FIRST),
     take: query.limit + 1,
-    select: reportSelect,
+    select: { ...reportSelect, createdAt: true },
   });
-  return {
-    data: rows.slice(0, query.limit).map(toAdminReport),
-    nextCursor: rows.length > query.limit ? encodeCursor(offset + query.limit) : null,
-  };
+  const { page, nextCursor } = pageOf(NEWEST_FIRST, rows, query.limit);
+  return { data: page.map(toAdminReport), nextCursor };
 }
 
 /** GET /admin/reports: every report, newest first, with its listing and reporter. */
@@ -293,7 +296,7 @@ function toAdminUser(user: AdminUserRow) {
  * Deleted accounts are left out.
  */
 export async function listAdminUsers(query: AdminUsersQuery) {
-  const offset = decodeCursor(query.cursor);
+  const after = whereAfter<Prisma.UserWhereInput>(NEWEST_FIRST, query.cursor);
   const where: Prisma.UserWhereInput = {
     deletedAt: null,
     ...(query.status === "blocked" && { blockedAt: { not: null } }),
@@ -308,14 +311,11 @@ export async function listAdminUsers(query: AdminUsersQuery) {
     }),
   };
   const rows = await prisma.user.findMany({
-    where,
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    skip: offset,
+    where: after ? { AND: [where, after] } : where,
+    orderBy: orderByKeys(NEWEST_FIRST),
     take: query.limit + 1,
-    select: adminUserSelect,
+    select: { ...adminUserSelect, createdAt: true },
   });
-  return {
-    data: rows.slice(0, query.limit).map(toAdminUser),
-    nextCursor: rows.length > query.limit ? encodeCursor(offset + query.limit) : null,
-  };
+  const { page, nextCursor } = pageOf(NEWEST_FIRST, rows, query.limit);
+  return { data: page.map(toAdminUser), nextCursor };
 }
