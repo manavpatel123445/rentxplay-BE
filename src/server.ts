@@ -1,8 +1,10 @@
 import { createApp } from "./app.ts";
 import { env } from "./config/env.ts";
 import { settleBackground } from "./lib/background.ts";
+import { closeDatabase } from "./lib/db.ts";
 import { closeRedis } from "./lib/redis.ts";
 import { startExpirySweeper } from "./modules/bookings/bookings.service.ts";
+import { startPaymentSweeper } from "./modules/payments/payments.service.ts";
 
 const server = createApp().listen(env.port, () => {
   console.log(`rentxplay-api listening on http://localhost:${env.port} (${env.nodeEnv})`);
@@ -14,6 +16,8 @@ if (env.isProduction && !env.redisUrl) {
 
 // Unanswered requests and unpaid approvals expire even when nobody opens them.
 const stopSweeper = startExpirySweeper();
+// Refunds and owner transfers whose Razorpay call failed are retried.
+const stopPaymentSweeper = startPaymentSweeper();
 
 // Slow clients can't hold a connection for long (slow-loris): headers must arrive within 15 s and
 // the whole request within 30 s. Node's defaults are 60 s and 300 s.
@@ -24,9 +28,10 @@ server.requestTimeout = 30_000;
 function shutdown(signal: NodeJS.Signals) {
   console.log(`${signal} received, shutting down`);
   stopSweeper();
+  stopPaymentSweeper();
   server.close(() => {
     void settleBackground()
-      .then(closeRedis)
+      .then(() => Promise.allSettled([closeRedis(), closeDatabase()]))
       .finally(() => process.exit(0));
   });
   setTimeout(() => process.exit(1), 10_000).unref();

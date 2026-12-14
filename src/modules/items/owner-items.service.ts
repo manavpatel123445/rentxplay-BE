@@ -18,7 +18,7 @@ import type {
 } from "./items.schemas.ts";
 import { ACTIVE_BOOKING, byIdOrSlug, itemNotFound, mediaUrl, pricesOf, ratingOf, visible } from "./items.service.ts";
 
-const STRIKE_LIMIT = 3;
+export const STRIKE_LIMIT = 3;
 const OPEN_BOOKING: BookingStatus[] = ["requested", "approved", "paid", "picked_up"];
 const REAPPROVAL_FROM: ReadonlySet<ItemStatus> = new Set(["live", "paused", "rejected"]);
 

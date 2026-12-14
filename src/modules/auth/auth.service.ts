@@ -87,11 +87,22 @@ export async function confirmSignup(input: ConfirmSignupInput, device: DeviceInf
   const row = await prisma.pendingSignup.findUnique({ where: { tokenHash: hashToken(input.token) } });
   if (!row || row.expiresAt <= new Date() || row.failedTries >= SIGNUP_LINK_TRIES) throw invalidLink();
 
-  const matches = await hashing.run(() => verify(input.password, row.passwordHash), signal);
-  if (!matches) {
-    await prisma.pendingSignup.updateMany({ where: { id: row.id }, data: { failedTries: { increment: 1 } } });
-    throw new HttpError(401, "INVALID_CREDENTIALS", NOT_THE_SIGNUP_PASSWORD, { password: NOT_THE_SIGNUP_PASSWORD });
+  // Take a try before checking the password, in one statement: parallel requests can't all slip
+  // past the limit while their checks run. A check that never ran (busy server, caller gone) gives
+  // its try back; a wrong password keeps it.
+  const { count: tryTaken } = await prisma.pendingSignup.updateMany({
+    where: { id: row.id, failedTries: { lt: SIGNUP_LINK_TRIES } },
+    data: { failedTries: { increment: 1 } },
+  });
+  if (tryTaken !== 1) throw invalidLink();
+  let matches: boolean;
+  try {
+    matches = await hashing.run(() => verify(input.password, row.passwordHash), signal);
+  } catch (error) {
+    await prisma.pendingSignup.updateMany({ where: { id: row.id, failedTries: { gt: 0 } }, data: { failedTries: { decrement: 1 } } });
+    throw error;
   }
+  if (!matches) throw new HttpError(401, "INVALID_CREDENTIALS", NOT_THE_SIGNUP_PASSWORD, { password: NOT_THE_SIGNUP_PASSWORD });
 
   let user: User;
   try {
@@ -336,8 +347,12 @@ export function requestPasswordReset(email: string) {
 /**
  * POST /auth/password/reset. Sets the new password, ends every session (whoever knew the old
  * password is logged out), and marks the email verified: using the link proves the user reads that
- * inbox. The token is used up only once the new password is hashed, so a busy server (503) or a
- * dropped request doesn't waste the link.
+ * inbox. It also disconnects Google: for an address that isn't Gmail or Workspace, a Google account
+ * only proves someone owned the inbox once (a recycled mailbox, a lapsed domain), and that person
+ * must not keep a way in after the real owner takes the account back. Gmail and Workspace accounts
+ * reconnect by themselves at the next Google sign-in; others log in and connect Google again.
+ * The token is used up only once the new password is hashed, so a busy server (503) or a dropped
+ * request doesn't waste the link.
  */
 export async function resetPassword(input: ResetPasswordInput, signal?: AbortSignal) {
   const row = await findLinkToken(input.token, "reset_password");
@@ -347,7 +362,7 @@ export async function resetPassword(input: ResetPasswordInput, signal?: AbortSig
     if (!(await consumeLinkToken(tx, row.id))) throw invalidLink();
     await tx.user.update({
       where: { id: row.userId },
-      data: { passwordHash, ...(row.user.emailVerifiedAt === null && { emailVerifiedAt: new Date() }) },
+      data: { passwordHash, googleSub: null, ...(row.user.emailVerifiedAt === null && { emailVerifiedAt: new Date() }) },
     });
     await tx.refreshToken.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: new Date() } });
   });

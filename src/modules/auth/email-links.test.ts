@@ -169,6 +169,14 @@ describe("forgotten password", () => {
     expect(await emailsTo(email)).toHaveLength(0);
   });
 
+  test("a reset disconnects Google: whoever once owned the address at Google loses that way in", async () => {
+    const { email } = await signUp();
+    await prisma.user.update({ where: { email }, data: { googleSub: `google-${randomUUID()}` } });
+    await forgot(email);
+    expect((await reset(await linkToken(email, "/reset-password"))).status).toBe(204);
+    expect(await prisma.user.findUniqueOrThrow({ where: { email }, select: { googleSub: true } })).toEqual({ googleSub: null });
+  });
+
   test("full reset: new password works, old one doesn't, every session ends, email verified, notice sent", async () => {
     const { email, accessToken, cookie } = await signUp();
     expect((await forgot(email.toUpperCase())).status).toBe(202);

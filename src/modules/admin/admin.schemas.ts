@@ -46,3 +46,36 @@ export const rejectItemSchema = z.object({
 });
 
 export type RejectItemInput = z.output<typeof rejectItemSchema>;
+
+export const BOOKING_STATUSES = [
+  "requested",
+  "approved",
+  "paid",
+  "picked_up",
+  "returned",
+  "completed",
+  "rejected",
+  "expired",
+  "cancelled",
+  "disputed",
+] as const;
+
+/** GET /admin/bookings: newest first. `q` matches the booking code, the item title or either party's email. */
+export const adminBookingsQuerySchema = z.object({
+  status: z.preprocess(
+    blank,
+    z.enum(BOOKING_STATUSES, { error: `Choose one of: ${BOOKING_STATUSES.join(", ")}.` }).optional(),
+  ),
+  q: z.preprocess(blank, z.string().trim().min(2, "Type at least 2 characters.").max(100, "Use 100 characters or fewer.").optional()),
+  ...page,
+});
+
+export type AdminBookingsQuery = z.output<typeof adminBookingsQuerySchema>;
+
+/** GET /admin/disputes: open ones oldest first (first come, first decided), resolved ones newest first. */
+export const adminDisputesQuerySchema = z.object({
+  status: z.preprocess(blank, z.enum(["open", "resolved"], { error: "Choose open or resolved." }).default("open")),
+  ...page,
+});
+
+export type AdminDisputesQuery = z.output<typeof adminDisputesQuerySchema>;

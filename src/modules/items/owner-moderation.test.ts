@@ -272,6 +272,21 @@ describe("owner listings, mass assignment, BOLA, and re-approval flow", () => {
     expect(itemBody.parse(okPhotos.body).photos.map((p) => p.s3Key)).toEqual(ownPhotos);
   });
 
+  test("a listing from an owner with 3 strikes can't be approved", async () => {
+    const created = z.object({ id: z.string() }).parse(
+      (await request(app).post("/api/v1/items").set("Authorization", `Bearer ${ownerAToken}`).send(validListingPayload())).body,
+    );
+    const before = await prisma.user.findUniqueOrThrow({ where: { id: ownerAId }, select: { strikes: true } });
+    await prisma.user.update({ where: { id: ownerAId }, data: { strikes: 3 } });
+    try {
+      const res = await request(app).post(`/api/v1/admin/items/${created.id}/approve`).set("Authorization", `Bearer ${adminToken}`);
+      expect(res.status).toBe(409);
+      expect((await prisma.item.findUniqueOrThrow({ where: { id: created.id } })).status).toBe("pending_review");
+    } finally {
+      await prisma.user.update({ where: { id: ownerAId }, data: before });
+    }
+  });
+
   test("admin approve/reject updates public visibility and sends email; editing a live item's content or photos reverts to pending_review", async () => {
     const created = itemBody.parse(
       (
@@ -462,6 +477,18 @@ describe("listing reports and admin user blocking", () => {
   test("admin block/unblock prevents self-block, revokes sessions, pauses live items, and restores access on unblock", async () => {
     const selfBlock = await request(app).post(`/api/v1/admin/users/${adminId}/block`).set("Authorization", `Bearer ${adminToken}`);
     expect([selfBlock.status, errorOf(selfBlock).code]).toEqual([409, "CANNOT_BLOCK_SELF"]);
+
+    // Another admin can't be blocked either; their sessions stay.
+    const otherAdmin = await prisma.user.create({
+      data: { email: `test-mod-admin2-${run}@rentxplay.test`, emailVerifiedAt: new Date(), role: "admin", name: "Admin Two" },
+    });
+    try {
+      const adminBlock = await request(app).post(`/api/v1/admin/users/${otherAdmin.id}/block`).set("Authorization", `Bearer ${adminToken}`);
+      expect([adminBlock.status, errorOf(adminBlock).code]).toEqual([409, "CANNOT_BLOCK_ADMIN"]);
+      expect((await prisma.user.findUniqueOrThrow({ where: { id: otherAdmin.id } })).blockedAt).toBeNull();
+    } finally {
+      await prisma.user.delete({ where: { id: otherAdmin.id } });
+    }
 
     const victim = await prisma.user.create({
       data: { email: `test-mod-victim-${run}@rentxplay.test`, emailVerifiedAt: new Date(), name: "Victim" },

@@ -4,6 +4,8 @@ import { rateLimit } from "../../middlewares/rate-limit.ts";
 import { authOf, requireAuth, requireVerifiedUser } from "../../middlewares/require-auth.ts";
 import { cancelBookingSchema, createBookingSchema, myBookingsQuerySchema, rejectBookingSchema } from "./bookings.schemas.ts";
 import { approveBooking, cancelBooking, createBooking, getBooking, listMyBookings, rejectBooking } from "./bookings.service.ts";
+import { disputeSchema, handoverPhotosSchema, handoverUploadSchema, reviewSchema } from "./tracking.schemas.ts";
+import { addHandoverPhotos, completeBooking, confirmPickup, confirmReturn, createHandoverUploads, openDispute, reviewBooking } from "./tracking.service.ts";
 
 const HOUR = 3_600_000;
 const byUser = (req: Request) => req.auth?.userId ?? null;
@@ -38,4 +40,36 @@ bookingsRouter.post("/bookings/:id/reject", ...requireAuth, actionLimit, async (
 
 bookingsRouter.post("/bookings/:id/cancel", ...requireAuth, actionLimit, async (req: Request<{ id: string }>, res) => {
   res.json(await cancelBooking(req.params.id, authOf(req).userId, parseBody(cancelBookingSchema, req.body)));
+});
+
+// ── After payment: photos, pickup, return, completion, disputes and reviews ──
+
+/** Signed upload URLs for pickup or return photos: { stage, count, contentTypes, contentLengths }. */
+bookingsRouter.post("/bookings/:id/photos/uploads", ...requireAuth, actionLimit, async (req: Request<{ id: string }>, res) => {
+  res.status(201).json(await createHandoverUploads(req.params.id, authOf(req).userId, parseBody(handoverUploadSchema, req.body)));
+});
+
+/** Records uploaded photos: { stage, keys }. Answers with the booking. */
+bookingsRouter.post("/bookings/:id/photos", ...requireAuth, actionLimit, async (req: Request<{ id: string }>, res) => {
+  res.status(201).json(await addHandoverPhotos(req.params.id, authOf(req).userId, parseBody(handoverPhotosSchema, req.body)));
+});
+
+bookingsRouter.post("/bookings/:id/pickup", ...requireAuth, actionLimit, async (req: Request<{ id: string }>, res) => {
+  res.json(await confirmPickup(req.params.id, authOf(req).userId));
+});
+
+bookingsRouter.post("/bookings/:id/return", ...requireAuth, actionLimit, async (req: Request<{ id: string }>, res) => {
+  res.json(await confirmReturn(req.params.id, authOf(req).userId));
+});
+
+bookingsRouter.post("/bookings/:id/complete", ...requireAuth, actionLimit, async (req: Request<{ id: string }>, res) => {
+  res.json(await completeBooking(req.params.id, authOf(req).userId));
+});
+
+bookingsRouter.post("/bookings/:id/dispute", ...requireAuth, actionLimit, async (req: Request<{ id: string }>, res) => {
+  res.json(await openDispute(req.params.id, authOf(req).userId, parseBody(disputeSchema, req.body)));
+});
+
+bookingsRouter.post("/bookings/:id/reviews", ...requireAuth, actionLimit, async (req: Request<{ id: string }>, res) => {
+  res.status(201).json(await reviewBooking(req.params.id, authOf(req).userId, parseBody(reviewSchema, req.body)));
 });

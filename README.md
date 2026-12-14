@@ -1,6 +1,6 @@
 # rentxplay-BE
 
-The RentXPlay API: Node.js + Express 5 + TypeScript. Express runtime with PostgreSQL through Prisma 7. Built so far: auth, `/me`, categories, item browsing, owner listings, admin moderation, and bookings up to payment. Payments come next.
+The RentXPlay API: Node.js + Express 5 + TypeScript. Express runtime with PostgreSQL through Prisma 7. Built so far: auth, `/me`, categories, item browsing, owner listings, admin moderation, bookings, and booking payments with Razorpay test mode (refunds and Route transfers to owners). Pickup, return and completion come next.
 
 ## Run it
 
@@ -93,7 +93,10 @@ The API refuses to start with unsafe settings. `NODE_ENV` must be `development`,
 | POST | `/api/v1/bookings` | Verified user: request a booking `{ itemId, from, to, handover, addressId? }` |
 | GET | `/api/v1/me/bookings` | My bookings: `?role=renter\|owner&tab=…` → `{ data, nextCursor }` |
 | GET | `/api/v1/bookings/:id` | Renter or owner: detail with price, timeline and `allowedActions` |
-| POST | `/api/v1/bookings/:id/approve` · `/reject` · `/cancel` | Owner approves or declines; either side cancels before payment |
+| POST | `/api/v1/bookings/:id/approve` · `/reject` · `/cancel` | Owner approves or declines; either side cancels before pickup (paid bookings are refunded per the PRD; an owner gets a strike) |
+| POST | `/api/v1/bookings/:id/pay` | Renter, approved booking, inside its 30 minutes → `{ orderId, amountPaise, currency, keyId, expiresAt, bookingCode }` for Razorpay Checkout; a repeat returns the same order. `503 PAYMENTS_UNAVAILABLE` without `RAZORPAY_*` keys |
+| POST | `/api/v1/bookings/:id/pay/verify` | `{ razorpayOrderId, razorpayPaymentId, razorpaySignature }` from Checkout → the booking detail, now `paid` |
+| POST | `/api/v1/payments/razorpay/webhook` | Razorpay only: `X-Razorpay-Signature` over the raw body; each event handled once |
 | GET | `/api/v1/admin/items` | Admin: moderation queue (`?status=pending_review`, oldest first) |
 | POST | `/api/v1/admin/items/:id/approve` · `/reject` | Admin: approve (`live`) or reject (`{ reason }`) a listing |
 | POST | `/api/v1/admin/users/:id/block` · `/unblock` | Admin: block (revokes sessions, pauses `live` items, cancels open requests) or unblock a user |
@@ -136,4 +139,4 @@ It creates throwaway `postman-…@rentxplay.test` accounts. Re-running within 15
 - [API design](docs/02-api-design.md): conventions, every endpoint by module, payments and webhooks, real-time events, background jobs, build order
 - [Load test and scaling](docs/03-load-and-scaling.md): measured capacity per endpoint, the login bottleneck, and the scaling plan
 
-Planned next: payments (Razorpay), then pickup, return and completion of bookings.
+Planned next: pickup, return and completion of bookings (they call `releaseOwnerPayout` and `settleDeposit` in `src/modules/payments/payments.service.ts`).

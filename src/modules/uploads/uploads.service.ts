@@ -59,7 +59,7 @@ function signS3PutUrl(
   config: S3Config,
   key: string,
   contentType: AllowedImageType,
-  contentLength: number | undefined,
+  contentLength: number,
   now = new Date(),
 ): string {
   const baseUrl = config.endpoint ? new URL(config.endpoint) : new URL(`https://${config.bucket}.s3.${config.region}.amazonaws.com`);
@@ -77,7 +77,7 @@ function signS3PutUrl(
     ["content-type", contentType],
     ["host", baseUrl.host],
   ];
-  if (contentLength !== undefined) headers.push(["content-length", String(contentLength)]);
+  headers.push(["content-length", String(contentLength)]);
   headers.sort((a, b) => a[0].localeCompare(b[0]));
 
   const signedHeaders = headers.map(([name]) => name).join(";");
@@ -102,6 +102,9 @@ function signS3PutUrl(
   return `${baseUrl.origin}${canonicalPath}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
+/** Stored photos are at most 2400 px on the long side (never upscaled). */
+export const CLOUDINARY_LIMIT = "c_limit,h_2400,w_2400";
+
 /** Signs a direct Cloudinary multipart POST upload locked to `public_id` and `allowed_formats`. */
 function signCloudinaryUpload(
   config: CloudinaryConfig,
@@ -114,6 +117,8 @@ function signCloudinaryUpload(
     ["allowed_formats", allowedFormat],
     ["public_id", publicId],
     ["timestamp", timestamp],
+    // Cloudinary can't sign a byte limit; this signed incoming transformation caps what is stored.
+    ["transformation", CLOUDINARY_LIMIT],
   ];
   const serializedParams = paramsToSign
     .sort((a, b) => a[0].localeCompare(b[0]))
@@ -130,11 +135,31 @@ function signCloudinaryUpload(
       signature,
       public_id: publicId,
       allowed_formats: allowedFormat,
+      transformation: CLOUDINARY_LIMIT,
     },
   };
 }
 
 export function createItemPhotoUploads(userId: string, input: ItemPhotoUploadInput) {
+  return signUploads(`items/${userId}`, input);
+}
+
+const HANDOVER_KEY_RE = new RegExp(`^handover\\/(${UUID_PART})\\/(${UUID_PART})\\/${UUID_PART}\\.(jpg|png|webp)$`, "i");
+
+/**
+ * Pickup and return photos (FR-23) live under handover/<booking>/<uploader>/, so a key names the
+ * booking and the person who uploaded it, and nobody can attach someone else's photo.
+ */
+export function createHandoverPhotoUploads(bookingId: string, userId: string, input: ItemPhotoUploadInput) {
+  return signUploads(`handover/${bookingId}/${userId}`, input);
+}
+
+export function isOwnHandoverKey(bookingId: string, userId: string, key: string): boolean {
+  const match = HANDOVER_KEY_RE.exec(key);
+  return match !== null && match[1]?.toLowerCase() === bookingId.toLowerCase() && match[2]?.toLowerCase() === userId.toLowerCase();
+}
+
+function signUploads(prefix: string, input: ItemPhotoUploadInput) {
   const cloudinary = cloudinaryConfig;
   const s3 = s3Config;
   if (!cloudinary && !s3 && (env.isProduction || !allowLocalStub)) {
@@ -144,9 +169,9 @@ export function createItemPhotoUploads(userId: string, input: ItemPhotoUploadInp
   return {
     data: input.contentTypes.map((contentType, index) => {
       const ext = PHOTO_EXT[contentType];
-      const publicId = `items/${userId}/${randomUUID()}`;
+      const publicId = `${prefix}/${randomUUID()}`;
       const s3Key = `${publicId}.${ext}`;
-      const contentLength = input.contentLengths?.[index];
+      const contentLength = input.contentLengths[index] ?? MAX_PHOTO_BYTES; // the schema sends one per photo
 
       if (cloudinary) {
         const signed = signCloudinaryUpload(cloudinary, publicId, ext);

@@ -35,14 +35,15 @@ export const itemPhotoUploadSchema = z
           .int("Give file sizes in whole bytes.")
           .min(1, "File cannot be empty.")
           .max(MAX_PHOTO_BYTES, "Each photo must be 5 MB or smaller."),
-      )
-      .optional(),
+        { error: "Give each photo's file size in bytes." },
+      ),
   })
   .superRefine((input, ctx) => {
     if (input.contentTypes.length !== input.count) {
       ctx.addIssue({ code: "custom", path: ["contentTypes"], message: "Send one content type per photo." });
     }
-    if (input.contentLengths !== undefined && input.contentLengths.length !== input.count) {
+    // Required: the S3 URL signs each size, so storage refuses a bigger file.
+    if (input.contentLengths.length !== input.count) {
       ctx.addIssue({ code: "custom", path: ["contentLengths"], message: "Send one file size per photo." });
     }
   });

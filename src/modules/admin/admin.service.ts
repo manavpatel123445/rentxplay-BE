@@ -6,7 +6,7 @@ import { sendEmail } from "../../lib/mailer.ts";
 import { orderByKeys, pageOf, type SortKey, whereAfter } from "../../lib/pagination.ts";
 import { isUuid } from "../../lib/validate.ts";
 import { itemNotFound } from "../items/items.service.ts";
-import { listingBaseSelect, toListingBase } from "../items/owner-items.service.ts";
+import { listingBaseSelect, STRIKE_LIMIT, toListingBase } from "../items/owner-items.service.ts";
 import type { AdminItemsQuery, AdminReportsQuery, AdminUsersQuery } from "./admin.schemas.ts";
 import { itemApprovedMessage, itemRejectedMessage } from "./emails.ts";
 
@@ -92,13 +92,16 @@ export async function approveItem(id: string) {
   const updated = await prisma.$transaction(async (tx) => {
     const item = await lockActiveItem(tx, id, {
       status: true,
-      owner: { select: { blockedAt: true, deletedAt: true } },
+      owner: { select: { blockedAt: true, deletedAt: true, strikes: true } },
     });
     if (item.status !== "pending_review" && item.status !== "rejected") {
       throw new HttpError(409, "INVALID_TRANSITION", "Only a pending or rejected listing can be approved.");
     }
     if (item.owner.blockedAt || item.owner.deletedAt) {
       throw new HttpError(409, "INVALID_TRANSITION", "Cannot approve a listing whose owner is blocked or deleted.");
+    }
+    if (item.owner.strikes >= STRIKE_LIMIT) {
+      throw new HttpError(409, "OWNER_SUSPENDED", `This owner has ${STRIKE_LIMIT} strikes, so their listings stay off the site.`);
     }
     return tx.item.update({
       where: { id },
@@ -140,7 +143,9 @@ export async function blockUser(targetUserId: string, adminUserId: string) {
   }
 
   return prisma.$transaction(async (tx) => {
-    const user = await lockActiveUser(tx, targetUserId, { id: true, blockedAt: true });
+    const user = await lockActiveUser(tx, targetUserId, { id: true, blockedAt: true, role: true });
+    // One admin can't lock out another: demote the account first (outside the API).
+    if (user.role === "admin") throw new HttpError(409, "CANNOT_BLOCK_ADMIN", "Admin accounts can't be blocked.");
 
     const now = user.blockedAt ?? new Date();
     const cancelAt = new Date();

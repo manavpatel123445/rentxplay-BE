@@ -354,6 +354,24 @@ describe("owner and renter actions", () => {
     expect((await act("owner", booking.id, "reject", { reason: "x".repeat(501) })).status).toBe(400);
   });
 
+  test("a listing renamed after review never puts its new title in an email", async () => {
+    const booking = bookingOf(await book("renter", pickup(80)));
+    // An owner edit: the new title is saved and the listing goes back to review.
+    const original = await prisma.item.findUniqueOrThrow({ where: { id: itemId }, select: { title: true, status: true } });
+    await prisma.item.update({ where: { id: itemId }, data: { title: "Pay a deposit at evil.example now", status: "pending_review" } });
+    try {
+      await settleBackground();
+      testOutbox.length = 0;
+      expect((await act("owner", booking.id, "reject")).status).toBe(200);
+      await settleBackground();
+      expect(testOutbox.map((email) => email.subject)).toEqual([`Your request for booking ${booking.code} was declined`]);
+      expect(testOutbox[0]?.text).not.toContain("evil.example");
+      expect(testOutbox[0]?.html).not.toContain("evil.example");
+    } finally {
+      await prisma.item.update({ where: { id: itemId }, data: original });
+    }
+  });
+
   test("cancel: renter before payment, owner only once approved", async () => {
     const waiting = bookingOf(await book("renter", pickup(80)));
     const ownerTry = await act("owner", waiting.id, "cancel");
@@ -374,9 +392,10 @@ describe("owner and renter actions", () => {
     expect((await book("renter2", pickup(85))).status).toBe(201);
     expect((await act("renter", approved.id, "cancel")).status).toBe(409);
 
-    await prisma.booking.update({ where: { id: waiting.id }, data: { status: "paid" } });
-    const paid = await act("renter", waiting.id, "cancel");
-    expect([paid.status, errorOf(paid).code]).toEqual([409, "CANCEL_AFTER_PAYMENT_UNAVAILABLE"]);
+    // Paid bookings cancel with refunds (payments.test.ts); once picked up, only support can.
+    await prisma.booking.update({ where: { id: waiting.id }, data: { status: "picked_up" } });
+    const started = await act("renter", waiting.id, "cancel");
+    expect([started.status, errorOf(started).code]).toEqual([409, "CANCEL_AFTER_PICKUP_UNAVAILABLE"]);
   });
 });
 

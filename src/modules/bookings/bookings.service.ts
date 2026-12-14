@@ -1,6 +1,7 @@
 /**
- * The booking flow up to payment: request → approve / reject / cancel / expire.
- * Paying, pickup, return and completion come with payments (Razorpay).
+ * The booking flow: request → approve / reject / cancel / expire → pay (payments module) → cancel
+ * with refunds. Pickup, return, completion, disputes and reviews are in tracking.service.ts; the
+ * tracker and allowed actions are pure rules in tracking-rules.ts.
  *
  * Every status change writes a BookingEvent (actor null = the system), so the booking page can
  * show a timeline. Double booking is impossible at the database level (bookings_no_overlap);
@@ -17,12 +18,20 @@ import { type Email, sendEmail } from "../../lib/mailer.ts";
 import { orderByKeys, pageOf, type SortKey, whereAfter } from "../../lib/pagination.ts";
 import { commissionOf } from "../../lib/pricing.ts";
 import { isUuid } from "../../lib/validate.ts";
+import { executePending, paymentSummary, planCancellationRefund } from "../payments/payments.service.ts";
 import { byIdOrSlug, freeBetween, itemNotFound, mediaUrl, quoteItem, visible } from "../items/items.service.ts";
+import { STRIKE_LIMIT } from "../items/owner-items.service.ts";
 import { type CreateBookingInput, type MyBookingsQuery, type ReasonInput, TABS } from "./bookings.schemas.ts";
-import { approvedMessage, cancelledMessage, expiredMessage, newRequestMessage, rejectedMessage } from "./emails.ts";
+import { approvedMessage, cancelledMessage, expiredMessage, newRequestMessage, rejectedMessage, reviewedTitle } from "./emails.ts";
+import { type ActionContext, allowedActions, buildTracker, nextStep, returnDueAt, reviewsCloseAt, type Role, type Who } from "./tracking-rules.ts";
+import { runTrackingSweep } from "./tracking.service.ts";
+
+export { allowedActions } from "./tracking-rules.ts";
 
 /** The owner has this long to answer a request (cut short if the pickup day ends first). */
 export const REQUEST_HOURS = 24;
+/** How long past the payment window an authorised payment may take to be captured. */
+export const CAPTURE_GRACE_MINUTES = 15;
 /** After approval the renter has this long to pay before the dates are released. */
 export const PAYMENT_MINUTES = 30;
 /** Requests one renter may have waiting at once, so nobody can tie up many owners' calendars. */
@@ -31,20 +40,18 @@ export const MAX_OPEN_REQUESTS = 10;
 const HOUR_MS = 3_600_000;
 
 /** Statuses after payment, when both sides see each other's phone and the full address. */
-const PAID_OR_LATER: BookingStatus[] = ["paid", "picked_up", "returned", "completed", "disputed"];
+export const PAID_OR_LATER: BookingStatus[] = ["paid", "picked_up", "returned", "completed", "disputed"];
 
-type Role = "renter" | "owner";
-
-const bookingNotFound = () => new HttpError(404, "NOT_FOUND", "Booking not found.");
+export const bookingNotFound = () => new HttpError(404, "NOT_FOUND", "Booking not found.");
 /** The renter can see the booking, so a 404 would be confusing: say who can do this. */
-const ownerOnly = (action: string) => new HttpError(403, "FORBIDDEN", `Only the owner can ${action} this request.`);
+export const ownerOnly = (action: string, what = "request") => new HttpError(403, "FORBIDDEN", `Only the owner can ${action} this ${what}.`);
 
-const notify = (email: Email) => {
+export const notify = (email: Email) => {
   runInBackground("booking email", () => sendEmail(email));
 };
 
 /** "12 Dec – 15 Dec 2026" for emails. */
-function dateRange(start: Date, end: Date) {
+export function dateRange(start: Date, end: Date) {
   const day = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
   const full = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
   return `${day.format(start)} – ${full.format(end)}`;
@@ -76,19 +83,62 @@ const summarySelect = {
   commissionPaise: true,
   expiresAt: true,
   createdAt: true,
+  approvedAt: true,
+  paidAt: true,
+  pickedUpAt: true,
+  returnedAt: true,
+  completedAt: true,
+  cancelledAt: true,
+  lateFeePaise: true,
   item: { select: { id: true, slug: true, title: true, area: true, photos: { select: { s3Key: true }, orderBy: { position: "asc" }, take: 1 } } },
   renter: { select: { id: true, name: true } },
   owner: { select: { id: true, name: true } },
+  reviews: { select: { authorId: true, rating: true, text: true, createdAt: true } },
+  _count: { select: { handoverPhotos: { where: { stage: "pickup" } } } },
 } satisfies Prisma.BookingSelect;
 
 type SummaryRow = Prisma.BookingGetPayload<{ select: typeof summarySelect }>;
 
 const roleOf = (row: { renterId: string }, viewerId: string): Role => (row.renterId === viewerId ? "renter" : "owner");
 
+/** Everything the tracker and the actions need, from a summary or detail row. */
+function trackingOf(row: SummaryRow, viewerId: string, now = new Date()) {
+  const role = roleOf(row, viewerId);
+  const startDay = fromDbDate(row.startDate);
+  const endDay = fromDbDate(row.endDate);
+  const today = todayInKolkata(now);
+  const reviewedAt = row.reviews.find((review) => review.authorId === viewerId)?.createdAt ?? null;
+  const ctx: ActionContext = { today, now, startDay, endDay, returnedAt: row.returnedAt, completedAt: row.completedAt, reviewed: reviewedAt !== null };
+  const actions = allowedActions(row.status, role, ctx);
+  const input = {
+    status: row.status,
+    role,
+    now,
+    today,
+    startDay,
+    endDay,
+    expiresAt: row.expiresAt,
+    createdAt: row.createdAt,
+    approvedAt: row.approvedAt,
+    paidAt: row.paidAt,
+    pickedUpAt: row.pickedUpAt,
+    returnedAt: row.returnedAt,
+    completedAt: row.completedAt,
+    cancelledAt: row.cancelledAt,
+    lateFeePaise: row.lateFeePaise,
+    reviewedAt,
+    hasPickupPhoto: row._count.handoverPhotos > 0,
+    actions,
+  };
+  return { role, input, actions, other: role === "renter" ? ("owner" as const) : ("renter" as const) };
+}
+
 function toSummary(row: SummaryRow, viewerId: string) {
   const role = roleOf(row, viewerId);
   const other = role === "renter" ? row.owner : row.renter;
   const cover = row.item.photos[0];
+  const tracking = trackingOf(row, viewerId);
+  const tracker = buildTracker(tracking.input);
   return {
     id: row.id,
     code: row.code,
@@ -106,6 +156,8 @@ function toSummary(row: SummaryRow, viewerId: string) {
     createdAt: row.createdAt.toISOString(),
     item: { id: row.item.id, slug: row.item.slug, title: row.item.title, area: row.item.area, coverPhotoUrl: cover ? mediaUrl(cover.s3Key) : null },
     otherParty: { id: other.id, name: other.name },
+    /** For list rows: the step the booking waits on and what happens next (the detail adds every step). */
+    tracker: { current: tracker.current, next: nextStep(tracking.input, tracking.other, tracking.actions) },
   };
 }
 
@@ -137,35 +189,42 @@ const detailSelect = {
   },
   renter: { select: { id: true, name: true, phone: true } },
   owner: { select: { id: true, name: true, phone: true } },
+  handoverPhotos: { select: { id: true, stage: true, s3Key: true, takenAt: true, uploadedBy: true }, orderBy: [{ takenAt: "asc" }, { id: "asc" }] },
+  dispute: {
+    select: { openedBy: true, reason: true, claimPaise: true, status: true, ownerKeepsPaise: true, resolutionNote: true, createdAt: true, resolvedAt: true },
+  },
   events: { select: { actorId: true, fromStatus: true, toStatus: true, note: true, createdAt: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] },
 } satisfies Prisma.BookingSelect;
 
 type DetailRow = Prisma.BookingGetPayload<{ select: typeof detailSelect }>;
 
-/** What the viewer can do next; the app shows a button for each. "pay" arrives with payments. */
-export function allowedActions(status: BookingStatus, role: Role): string[] {
-  if (role === "owner") {
-    if (status === "requested") return ["approve", "reject"];
-    if (status === "approved") return ["cancel"];
-    return [];
-  }
-  return status === "requested" || status === "approved" ? ["cancel"] : [];
-}
-
 const addressShape = { label: true, line1: true, line2: true, area: true, pincode: true, lat: true, lng: true } satisfies Prisma.AddressSelect;
 type AddressSnapshot = Prisma.AddressGetPayload<{ select: typeof addressShape }>;
 
-function toDetail(row: DetailRow, viewerId: string) {
+function toDetail(row: DetailRow, viewerId: string, payment: Awaited<ReturnType<typeof paymentSummary>>) {
   const role = roleOf(row, viewerId);
   const paid = PAID_OR_LATER.includes(row.status);
   const other = role === "renter" ? row.owner : row.renter;
   const address = row.deliveryAddress as AddressSnapshot | null;
-  const actorOf = (actorId: string | null) => {
+  const actorOf = (actorId: string | null): Who => {
     if (actorId === null) return "system";
     if (actorId === row.renterId) return "renter";
     if (actorId === row.ownerId) return "owner";
     return "admin";
   };
+  const tracking = trackingOf(row, viewerId);
+  // No second "pay" while Razorpay is capturing the first payment.
+  const actions = tracking.actions.filter((action) => action !== "pay" || payment.status !== "processing");
+  const actors: Partial<Record<BookingStatus, Who>> = {};
+  for (const event of row.events) actors[event.toStatus] = actorOf(event.actorId);
+  const reviewOf = (authorId: string) => {
+    const review = row.reviews.find((one) => one.authorId === authorId);
+    return review ? { rating: review.rating, text: review.text, createdAt: review.createdAt.toISOString() } : null;
+  };
+  // The other side's review stays hidden until the viewer has written theirs or the window closed,
+  // so nobody can copy or answer it.
+  const mine = reviewOf(viewerId);
+  const theirsVisible = mine !== null || (row.completedAt !== null && new Date() >= reviewsCloseAt(row.completedAt));
   return {
     ...toSummary(row, viewerId),
     // Contact details are shared only once the renter has paid.
@@ -193,7 +252,37 @@ function toDetail(row: DetailRow, viewerId: string) {
     cancelledBy: row.cancelledBy === null ? null : actorOf(row.cancelledBy),
     /** The owner's reason for rejecting, or the canceller's reason. */
     reason: row.cancelReason,
-    allowedActions: allowedActions(row.status, role),
+    allowedActions: actions,
+    /** The item is due back by then (India time on the return day); later adds a late fee. */
+    returnDueAt: returnDueAt(fromDbDate(row.endDate)).toISOString(),
+    /** Seven steps from request to review and the one thing that happens next. */
+    tracker: buildTracker({ ...tracking.input, actions, actors }),
+    /** Pickup and return photos from both sides, timestamped by the API. */
+    photos: row.handoverPhotos.map((photo) => ({
+      id: photo.id,
+      stage: photo.stage,
+      url: mediaUrl(photo.s3Key),
+      takenAt: photo.takenAt.toISOString(),
+      by: photo.uploadedBy === row.renterId ? "renter" : "owner",
+    })),
+    reviews: {
+      mine,
+      /** Null while hidden (see theirsWritten). */
+      theirs: theirsVisible ? reviewOf(role === "renter" ? row.ownerId : row.renterId) : null,
+      theirsWritten: row.reviews.some((one) => one.authorId !== viewerId),
+    },
+    dispute: row.dispute && {
+      status: row.dispute.status,
+      openedBy: actorOf(row.dispute.openedBy),
+      reason: row.dispute.reason,
+      claimPaise: row.dispute.claimPaise,
+      ownerKeepsPaise: row.dispute.ownerKeepsPaise,
+      resolutionNote: row.dispute.resolutionNote,
+      createdAt: row.dispute.createdAt.toISOString(),
+      resolvedAt: row.dispute.resolvedAt?.toISOString() ?? null,
+    },
+    /** Confirmed by the API (checkout signature or webhook); refunds and payouts move with webhooks. */
+    payment,
     timeline: row.events.map((event) => ({
       from: event.fromStatus,
       to: event.toStatus,
@@ -218,16 +307,30 @@ const EXPIRY_REASON: Record<"requested" | "approved", { note: string; why: strin
  */
 export async function expireStaleBookings(where: Prisma.BookingWhereInput = {}): Promise<number> {
   const now = new Date();
+  // Checkout was opened (an order exists) or a payment awaits capture: wait CAPTURE_GRACE_MINUTES past
+  // the window, so a payment finishing in the last seconds isn't refunded. No new payment can start.
+  const capturing: Prisma.BookingWhereInput = {
+    status: "approved",
+    expiresAt: { gt: new Date(now.getTime() - CAPTURE_GRACE_MINUTES * 60_000) },
+    payments: { some: { kind: "charge", status: { in: ["created", "pending"] } } },
+  };
   const stale = await prisma.booking.findMany({
-    where: { AND: [where, { status: { in: ["requested", "approved"] }, expiresAt: { lte: now } }] },
-    select: { id: true, code: true, status: true, item: { select: { title: true } }, renter: { select: { email: true } } },
+    where: { AND: [where, { status: { in: ["requested", "approved"] }, expiresAt: { lte: now } }, { NOT: capturing }] },
+    select: {
+      id: true,
+      code: true,
+      status: true,
+      item: { select: { title: true, status: true } },
+      renter: { select: { email: true } },
+      payments: { where: { kind: "charge" }, select: { id: true }, take: 1 },
+    },
     take: 200,
   });
   let expired = 0;
   for (const booking of stale) {
     const from = booking.status as "requested" | "approved";
     const changed = await prisma.$transaction(async (tx) => {
-      const { count } = await tx.booking.updateMany({ where: { id: booking.id, status: from, expiresAt: { lte: now } }, data: { status: "expired" } });
+      const { count } = await tx.booking.updateMany({ where: { id: booking.id, status: from, expiresAt: { lte: now }, NOT: capturing }, data: { status: "expired" } });
       if (count === 1) {
         await tx.bookingEvent.create({ data: { bookingId: booking.id, actorId: null, fromStatus: from, toStatus: "expired", note: EXPIRY_REASON[from].note } });
       }
@@ -235,7 +338,9 @@ export async function expireStaleBookings(where: Prisma.BookingWhereInput = {}):
     });
     if (changed) {
       expired += 1;
-      notify(expiredMessage({ to: booking.renter.email, id: booking.id, code: booking.code, title: booking.item.title, why: EXPIRY_REASON[from].why }));
+      notify(
+        expiredMessage({ to: booking.renter.email, id: booking.id, code: booking.code, title: reviewedTitle(booking.item), why: EXPIRY_REASON[from].why, mayHavePaid: booking.payments.length > 0 }),
+      );
     }
   }
   return expired;
@@ -251,7 +356,7 @@ export async function getBooking(id: string, viewerId: string) {
   // Anyone but the renter and the owner gets 404, not 403: booking ids reveal nothing.
   const row = await prisma.booking.findFirst({ where: { id, ...partyOf(viewerId) }, select: detailSelect });
   if (!row) throw bookingNotFound();
-  return toDetail(row, viewerId);
+  return toDetail(row, viewerId, await paymentSummary(row.id, roleOf(row, viewerId)));
 }
 
 const MY_BOOKINGS_ORDER = [
@@ -370,7 +475,7 @@ export async function createBooking(renterId: string, input: CreateBookingInput)
 
 // ── Owner and renter actions ──────────────────────────────────────────────
 
-function invalidTransition(status: BookingStatus, action: string): HttpError {
+export function invalidTransition(status: BookingStatus, action: string): HttpError {
   const now: Partial<Record<BookingStatus, string>> = {
     expired: "This booking has expired.",
     cancelled: "This booking was cancelled.",
@@ -380,7 +485,7 @@ function invalidTransition(status: BookingStatus, action: string): HttpError {
 }
 
 /** Locks the booking row for the rest of the transaction and returns it, or 404 if the caller isn't on it. */
-async function lockBooking(tx: Prisma.TransactionClient, id: string, userId: string) {
+export async function lockBooking(tx: Prisma.TransactionClient, id: string, userId: string) {
   await tx.$queryRaw`SELECT 1 FROM bookings WHERE id = ${id}::uuid FOR UPDATE`;
   const booking = await tx.booking.findFirst({
     where: { id, ...partyOf(userId) },
@@ -394,7 +499,11 @@ async function lockBooking(tx: Prisma.TransactionClient, id: string, userId: str
       startDate: true,
       endDate: true,
       expiresAt: true,
-      item: { select: { title: true } },
+      ratePaise: true,
+      depositPaise: true,
+      pickedUpAt: true,
+      returnedAt: true,
+      item: { select: { title: true, status: true } },
       renter: { select: { email: true } },
       owner: { select: { email: true } },
     },
@@ -407,13 +516,13 @@ async function lockBooking(tx: Prisma.TransactionClient, id: string, userId: str
   return booking;
 }
 
-type Locked = Awaited<ReturnType<typeof lockBooking>>;
+export type Locked = Awaited<ReturnType<typeof lockBooking>>;
 
-async function moveTo(
+export async function moveTo(
   tx: Prisma.TransactionClient,
   booking: Locked,
   to: BookingStatus,
-  actorId: string,
+  actorId: string | null,
   data: Prisma.BookingUpdateInput = {},
   note: string | null = null,
 ) {
@@ -421,7 +530,7 @@ async function moveTo(
   await tx.bookingEvent.create({ data: { bookingId: booking.id, actorId, fromStatus: booking.status, toStatus: to, note } });
 }
 
-const mailOf = (booking: Locked, to: string) => ({ to, id: booking.id, code: booking.code, title: booking.item.title });
+export const mailOf = (booking: Locked, to: string) => ({ to, id: booking.id, code: booking.code, title: reviewedTitle(booking.item) });
 
 /** The database's own no-double-booking rule fired (two approvals raced past the check). */
 function isOverlapViolation(error: unknown): boolean {
@@ -490,7 +599,7 @@ export async function approveBooking(id: string, ownerId: string) {
   const { booking, others } = result;
   notify(approvedMessage(mailOf(booking, booking.renter.email)));
   for (const other of others) {
-    notify(expiredMessage({ to: other.email, id: other.id, code: other.code, title: booking.item.title, why: "the owner accepted another request for those dates." }));
+    notify(expiredMessage({ to: other.email, id: other.id, code: other.code, title: reviewedTitle(booking.item), why: "the owner accepted another request for those dates." }));
   }
   return getBooking(id, ownerId);
 }
@@ -511,9 +620,9 @@ export async function rejectBooking(id: string, ownerId: string, input: ReasonIn
 }
 
 /**
- * Either side cancels before payment: the renter while requested or approved, the owner once
- * approved (a waiting request is declined instead). Unpaid, so no refund and no strike.
- * Cancelling after payment needs refunds and arrives with payments.
+ * Either side cancels before pickup: the renter while requested, approved or paid; the owner once
+ * approved or paid (a waiting request is declined instead). Unpaid: no refund and no strike. Paid:
+ * refunds per the PRD (payment-rules.ts cancellationRefund), and an owner who cancels gets a strike.
  */
 export async function cancelBooking(id: string, userId: string, input: ReasonInput) {
   if (!isUuid(id)) throw bookingNotFound();
@@ -521,28 +630,47 @@ export async function cancelBooking(id: string, userId: string, input: ReasonInp
   const { booking, by } = await prisma.$transaction(async (tx) => {
     const locked = await lockBooking(tx, id, userId);
     const role: Role = locked.renterId === userId ? "renter" : "owner";
-    if (PAID_OR_LATER.includes(locked.status)) {
-      throw new HttpError(409, "CANCEL_AFTER_PAYMENT_UNAVAILABLE", "This booking is paid. To cancel it, contact support for now.");
+    if (PAID_OR_LATER.includes(locked.status) && locked.status !== "paid") {
+      throw new HttpError(409, "CANCEL_AFTER_PICKUP_UNAVAILABLE", "This rental has started. To cancel it, contact support.");
     }
     if (role === "owner" && locked.status === "requested") {
       throw new HttpError(409, "INVALID_TRANSITION", "Decline the request instead of cancelling it.");
     }
-    if (locked.status !== "requested" && locked.status !== "approved") throw invalidTransition(locked.status, "cancel");
+    if (locked.status !== "requested" && locked.status !== "approved" && locked.status !== "paid") throw invalidTransition(locked.status, "cancel");
+    if (locked.status === "paid") {
+      await planCancellationRefund(tx, locked.id, role);
+      if (role === "owner") {
+        const { strikes } = await tx.user.update({ where: { id: locked.ownerId }, data: { strikes: { increment: 1 } }, select: { strikes: true } });
+        // The third strike pauses every live listing, not only new ones (owner-items refuses those).
+        if (strikes >= STRIKE_LIMIT) await tx.item.updateMany({ where: { ownerId: locked.ownerId, status: "live", deletedAt: null }, data: { status: "paused" } });
+      }
+    }
     await moveTo(tx, locked, "cancelled", userId, { cancelledAt: new Date(), cancelledBy: userId, cancelReason: input.reason ?? null }, input.reason ?? null);
     return { booking: locked, by: role };
   });
+  // Refunds and transfer reversals go to Razorpay after the answer; the sweeper retries failures.
+  if (booking.status === "paid") runInBackground("cancellation refund", () => executePending(id));
   // Nobody needs an email about a request they never answered; the owner sees it disappear.
-  if (by === "owner") notify(cancelledMessage({ ...mailOf(booking, booking.renter.email), by }));
-  else if (booking.status === "approved") notify(cancelledMessage({ ...mailOf(booking, booking.owner.email), by }));
+  const paid = booking.status === "paid";
+  if (by === "owner") notify(cancelledMessage({ ...mailOf(booking, booking.renter.email), by, paid }));
+  else if (booking.status === "approved" || booking.status === "paid") notify(cancelledMessage({ ...mailOf(booking, booking.owner.email), by, paid }));
   return getBooking(id, userId);
 }
 
-/** Expires stale bookings every minute while the server runs (not in tests). Returns a stop function. */
+/**
+ * Every minute while the server runs (not in tests): expires stale bookings, then sends due
+ * reminders and completes returns nobody disputed within 48 hours. Returns a stop function.
+ */
 export function startExpirySweeper(everyMs = 60_000): () => void {
   const timer = setInterval(() => {
-    expireStaleBookings().catch((error: unknown) => {
-      console.error("booking expiry sweep failed:", error);
-    });
+    expireStaleBookings()
+      .catch((error: unknown) => {
+        console.error("booking expiry sweep failed:", error);
+      })
+      .then(() => runTrackingSweep())
+      .catch((error: unknown) => {
+        console.error("booking tracking sweep failed:", error);
+      });
   }, everyMs);
   timer.unref();
   return () => {

@@ -79,7 +79,7 @@ Sign-up and log-in take **only email and password**. Name and phone are collecte
 | POST | `/auth/logout` | refresh token | Revoke the refresh token, clear the cookie | Built |
 | POST | `/auth/email/verify` | — | `{ token }` from the verification link → `{ email, emailVerified: true }` | Built |
 | POST | `/auth/password/forgot` | — | `{ email }` → always `202`, no body; emails a reset link if the account exists | Built |
-| POST | `/auth/password/reset` | — | `{ token, password }` from the reset link → `204`; every session ends | Built |
+| POST | `/auth/password/reset` | — | `{ token, password }` from the reset link → `204`; every session ends and Google is disconnected (Gmail and Workspace reconnect at the next Google sign-in; others log in and connect again) | Built |
 | POST | `/auth/google` | — | (FR-03) Sign in or sign up with a Google ID token → `201` new account, `200` existing; same body and cookie as log-in | Built |
 
 **Validation** (Zod; the same rules and messages as the web app's `src/lib/auth/validate.ts`):
@@ -279,7 +279,7 @@ Errors: `409 DATES_TAKEN`, `422 BELOW_MIN_DAYS` / `ABOVE_MAX_DAYS`, `422 OUTSIDE
 | PATCH | `/items/:id` | Owner | Edit; sensitive edits reset `live`/`paused`/`rejected` to `pending_review` |
 | POST | `/items/:id/pause` · `/resume` | Owner | Pause a `live` listing or resume a `paused` listing |
 | DELETE | `/items/:id` | Owner | Soft delete; refused with `409 HAS_ACTIVE_BOOKINGS` if any are active |
-| POST | `/uploads/item-photos` | Bearer + verified email | Get pre-signed S3 PUT URLs (`image/jpeg`, `image/png`, `image/webp`, max 5 MB, scoped `items/<userId>/<uuid>.<ext>`) |
+| POST | `/uploads/item-photos` | Bearer + verified email | Get pre-signed upload URLs (`image/jpeg`, `image/png`, `image/webp`, max 5 MB, scoped `items/<userId>/<uuid>.<ext>`). `contentLengths` (one per photo) is required: S3 URLs sign each size; Cloudinary stores at most 2400 px on the long side |
 | PUT | `/items/:id/photos` | Owner | Set photos and order from uploaded `s3Key`s (3–8); resets `live`/`paused`/`rejected` to `pending_review` |
 | GET | `/items/:id/blocks` · POST · DELETE `/:blockId` | Owner | Block or unblock dates (FR-08) |
 | POST | `/items/:idOrSlug/reports` | Bearer + verified email | Report a live listing (`scam`, `wrong`, `prohibited`, `other`) |
@@ -297,13 +297,14 @@ Create request body: `title`, `categoryId`, `description`, `inTheBox[]`, `condit
 | POST | `/bookings/:id/approve` | Owner | `requested → approved`, starts the 30-minute payment window (**built**) |
 | POST | `/bookings/:id/reject` | Owner | `requested → rejected` (optional `reason`) (**built**) |
 | POST | `/bookings/:id/cancel` | Renter or owner | Cancel before payment (**built**); after payment with refund rules (with payments) |
-| POST | `/uploads/handover-photos` | Renter or owner | Upload URLs for pickup and return photos (see [Handover](#handover-pickup-return-complete)) |
-| POST | `/bookings/:id/pickup` | Renter or owner | Confirm pickup with photos; when both have confirmed, `paid → picked_up` |
-| POST | `/bookings/:id/return` | Renter or owner | Log return photos; the owner's confirmation moves `picked_up → returned` and sets the late fee |
-| POST | `/bookings/:id/complete` | Owner | Condition OK: `returned → completed`, deposit refund queued. Done automatically 48 h after return if nobody disputes |
-| POST | `/bookings/:id/reviews` | Renter or owner | Review the other side after `completed` (see [Reviews](#reviews)) |
-
-The upload, pickup, return, complete and review endpoints are **designed, not built**.
+| POST | `/bookings/:id/photos/uploads` | Renter or owner | Upload URLs for pickup and return photos (see [Handover](#handover-pickup-return-complete)) (**built**) |
+| POST | `/bookings/:id/photos` | Renter or owner | Record uploaded photos; the API timestamps them (**built**) |
+| POST | `/bookings/:id/pickup` | Renter or owner | `paid → picked_up` from the pickup day, once a pickup photo exists (**built**) |
+| POST | `/bookings/:id/return` | Owner | `picked_up → returned`, sets the late fee, releases the owner's held payout (**built**) |
+| POST | `/bookings/:id/complete` | Owner | Condition OK: `returned → completed`, deposit settled. Automatic 48 h after return if nobody disputes (**built**) |
+| POST | `/bookings/:id/dispute` | Renter or owner | `returned → disputed` within 48 h of return (**built**) |
+| POST | `/bookings/:id/reviews` | Renter or owner | Review the other side after `completed` (see [Reviews](#reviews)) (**built**) |
+| POST | `/admin/bookings/:id/dispute/resolve` | Admin | Split the deposit and complete a disputed booking (**built**) |
 
 `POST /bookings`
 
@@ -343,62 +344,41 @@ Server checks, in order: verified email, the item exists and is `live` (`itemId`
 | cancel (owner) | Owner | approved → cancelled | Unpaid, so no refund and no strike; renter emailed. A waiting request is declined instead (`409`) |
 | cancel (renter) | Renter | paid → cancelled | Rent refund: 100% if more than 48 h before pickup, 50% for 24–48 h, 0% under 24 h. Fees follow the rent; deposit always refunded |
 | cancel (owner) | Owner | paid → cancelled | Full refund to renter; owner gets a strike (with payments; until then `409 CANCEL_AFTER_PAYMENT_UNAVAILABLE`) |
-| pickup | Both | paid → picked_up | Each side confirms with photos; moves when both have |
-| return | Both | picked_up → returned | Renter's photos are evidence; the owner's confirmation moves it. Late fee = 1.5 × 1-day rate per extra day, taken from the deposit |
-| complete | Owner | returned → completed | Queues deposit refund (minus late fee). Automatic after 48 h without a dispute |
-| dispute | Both | returned → disputed | Within 48 h of return (see Trust) |
+| pickup | Both | paid → picked_up | From the pickup day (Asia/Kolkata) until the return day, once either side added a pickup photo |
+| return | Owner | picked_up → returned | Late fee = 1.5 × the day rate per extra day or part day after 8 pm on the return day. Releases the owner's held payout |
+| complete | Owner | returned → completed | Deposit settled: the owner keeps the late fee, the rest is refunded. Automatic after 48 h without a dispute |
+| dispute | Both | returned → disputed | Within 48 h of return. The owner says how much of the deposit they claim |
 | review | Both | stays completed | One review each, within 14 days of completion |
+| add_photo | Both | — | Pickup photos while paid (from the pickup day) or picked_up; return photos while picked_up, returned (48 h) or disputed |
 
 ### Handover: pickup, return, complete
 
-Designed, not built. Uses the `handover_photos` table as it is: a side has confirmed a stage once it has photos for that stage, so no new columns are needed.
+Built in `src/modules/bookings/tracking.service.ts`; the rules (due time, late fee, actions, tracker) are pure functions in `tracking-rules.ts`. Request and response examples for the website: the hand-over note in the web repo's session notes.
 
-**1. Get upload URLs.** `POST /uploads/handover-photos`
+**1. Photos.** `POST /bookings/:id/photos/uploads` with `{ "stage": "pickup" | "return", "count", "contentTypes", "contentLengths" }` → `201` with the same shape as `/uploads/item-photos`. Keys sit under `handover/<bookingId>/<userId>/`, so a photo can't be reused on another booking or by the other person. Upload each file, then `POST /bookings/:id/photos` with `{ "stage", "keys": [...] }` (1–8 at a time, at most 12 per person and stage) → `201` with the booking. The API sets `takenAt` when it records them, so nobody can backdate a photo. Outside the stage's window → `409 PHOTOS_CLOSED`; a key that isn't yours for this booking → `400 VALIDATION_FAILED`.
 
-```json
-// request
-{ "bookingId": "…", "stage": "pickup", "count": 3, "contentTypes": ["image/jpeg", "image/jpeg", "image/webp"], "contentLengths": [812345, 790112, 401223] }
+**2. Pickup.** `POST /bookings/:id/pickup`, no body, either side → `200`. `409 PICKUP_NOT_OPEN` before the pickup day, `409 PICKUP_WINDOW_PASSED` after the return day, `409 PICKUP_PHOTO_REQUIRED` with no pickup photo yet.
 
-// 201 response: the same shape as /uploads/item-photos
-{ "data": [{ "uploadUrl": "…", "method": "PUT", "s3Key": "handovers/<bookingId>/<userId>/<uuid>.jpg",
-             "contentType": "image/jpeg", "maxBytes": 5242880, "expiresInSeconds": 300 }] }
-```
+**3. Return.** `POST /bookings/:id/return`, owner only (`403` for the renter), no body → `200`. The item is due back by **8 pm India time on the return day** (`returnDueAt` on the booking). Late fee = 1.5 × `ratePaise` for each extra day or part day, in `price.lateFeePaise`; it comes out of the deposit when it is settled (never more than the deposit). The renter's first return photo taken from the start of the return day (India time) counts as the return time if it is earlier than the owner's confirmation, so an owner who confirms late can't add days; a photo from before the return day is ignored, so a renter can't photograph the item at pickup and keep it. Then `releaseOwnerPayout` lets the owner's held Route transfer settle.
 
-Only the renter or owner of the booking (anyone else `404`), only while the booking is `paid` (stage `pickup`) or `picked_up`/`returned` (stage `return`), otherwise `409 INVALID_TRANSITION`. 2 to 8 photos. Keys sit under `handovers/<bookingId>/<userId>/`, so a photo can't be reused on another booking or by the other person.
+**4. Complete or dispute.** `POST /bookings/:id/complete` (owner) → `200`, `settleDeposit`. `POST /bookings/:id/dispute` with `{ "reason" (10–1,000 chars), "claimPaise" }` (the owner must claim 1 paisa up to the deposit; the renter's claim is 0) → `200`; after 48 h → `409 DISPUTE_WINDOW_CLOSED`; completing a disputed booking → `409 DISPUTE_OPEN`. With no answer and no dispute 48 h after `returnedAt`, the sweeper completes it (event by `system`). An admin decides a dispute with `POST /admin/bookings/:id/dispute/resolve` `{ "ownerKeepsPaise", "note"? }` → `{ id, status: "completed", refundPaise, claimPaise }`.
 
-**2. Confirm.** `POST /bookings/:id/pickup` and `POST /bookings/:id/return`, same body:
+**5. Reminders** (FR-28), from the same once-a-minute sweep, each once per booking (`booking_reminders`): the day before pickup from 9 am (both sides), 24 h and 2 h before the return is due (renter), and once when overdue (both).
+
+`GET /bookings/:id` gains `returnDueAt`, `photos: [{ id, stage, url, takenAt, by }]`, `reviews: { mine, theirs, theirsWritten }`, `dispute` and `tracker`:
 
 ```json
-{ "photoKeys": ["handovers/…/a.jpg", "handovers/…/b.jpg"] }
-```
-
-→ `200` with the updated booking. Checks, in order:
-
-1. You're the renter or owner (else `404`).
-2. The status allows it (else `409 INVALID_TRANSITION`).
-3. Pickup only from the pickup day (Asia/Kolkata); earlier → `422 TOO_EARLY_FOR_PICKUP`.
-4. 2–8 keys, each under your own `handovers/<bookingId>/<userId>/` prefix (else `400 VALIDATION_FAILED` with `fields.photoKeys`).
-
-Then:
-
-- **Pickup:** saves your photos. When both sides have pickup photos, `paid → picked_up` and `pickedUpAt` is set.
-- **Return:** allowed while `picked_up`; the renter can still add photos while `returned` (until completed). The renter's photos are kept as evidence. The owner's confirmation moves `picked_up → returned` and sets `returnedAt`. The owner is the one who gets the item back, so the renter can't close it alone.
-- **Late fee:** if the return day (Asia/Kolkata) is after the booking's `to` date, `lateFeePaise` = 1.5 × the 1-day rate × extra days, at most the deposit. Days are counted to the **earlier** of the two sides' return photos, so an owner who confirms late can't add days.
-- **Repeats:** confirming a stage you've already confirmed returns `200` with the booking unchanged, so a retry on a bad network is safe. New photos are ignored.
-
-**3. Complete.** `POST /bookings/:id/complete`, owner only, no body, `returned → completed` → `200` with the booking. The deposit minus `lateFeePaise` is queued for refund (with payments). If the owner does nothing and nobody opens a dispute within 48 h of `returnedAt`, the expiry sweep completes it.
-
-`GET /bookings/:id` gains a `handover` block (photo URLs are signed and expire after 1 hour, because these photos are private to the two sides and admins):
-
-```json
-"handover": {
-  "pickup": { "renterConfirmedAt": "…", "ownerConfirmedAt": null,
-              "photos": [{ "url": "…", "by": "renter", "takenAt": "…" }] },
-  "return": { "renterConfirmedAt": null, "ownerConfirmedAt": null, "photos": [] }
+"tracker": {
+  "current": "picked_up",
+  "steps": [{ "key": "requested", "state": "done", "at": "…", "by": "renter" }, "… approved, paid, picked_up, returned, completed, reviewed"],
+  "next": { "who": "both", "action": "pickup", "label": "Confirm the pickup once the item changes hands", "dueAt": "…" },
+  "ended": null
 }
 ```
 
-Not in MVP: a renter who never picks up, or an owner who never hands over. Those go to support until disputes (P2).
+`state` is `done | current | upcoming | skipped` (skipped: the booking ended early). `at` is when a done step happened, or when a current or upcoming step is planned. `next.action` is the viewer's button (one of `allowedActions`) or null while they wait. Rows of `GET /me/bookings` carry `tracker: { current, next }`.
+
+Not built: a renter who never picks up, or an owner who never hands over (the booking stays `paid`; support handles it). Photo URLs are public media URLs with unguessable keys, not signed.
 
 ## Payments — MVP (FR-19 to FR-21)
 
@@ -424,15 +404,15 @@ Test mode only until launch: `rzp_test_` keys, no live keys in any environment f
 
 | Method | Path | Auth | Phase | Purpose |
 | --- | --- | --- | --- | --- |
-| POST | `/uploads/handover-photos` | Renter or owner | MVP | Pre-signed URLs for pickup/return photos (see [Handover](#handover-pickup-return-complete)) |
+| POST | `/bookings/:id/photos/uploads` | Renter or owner | MVP | Upload URLs for pickup/return photos (see [Handover](#handover-pickup-return-complete)) |
 | POST | `/bookings/:id/reviews` | Renter or owner | MVP | One review each way after `completed` (see [Reviews](#reviews)) |
 | GET | `/items/:idOrSlug/reviews` · `/users/:id/reviews` | — | MVP | Paginated (see [Reviews](#reviews)) |
-| POST | `/bookings/:id/dispute` | Renter or owner | P2 | `{ "reason", "claimPaise", "photoKeys": [] }`, within 48 h of return |
+| POST | `/bookings/:id/dispute` | Renter or owner | P2 | `{ "reason", "claimPaise" }`, within 48 h of return; evidence goes in as return photos (**built**) |
 | GET | `/me/earnings` | Owner | P2 | Rent earned, commission, payouts (FR-22) |
 
 ### Reviews
 
-Designed, not built. Uses the `reviews` table as it is.
+Writing is built (`tracking.service.ts`); the read endpoints below are not.
 
 **Write.** `POST /bookings/:id/reviews`
 
@@ -440,13 +420,12 @@ Designed, not built. Uses the `reviews` table as it is.
 // request: text is optional, up to 1,000 characters
 { "rating": 5, "text": "Worked perfectly, owner was on time." }
 
-// 201 response
-{ "id": "…", "rating": 5, "text": "Worked perfectly, owner was on time.", "about": "owner", "visible": false, "createdAt": "…" }
+// 201 response: the booking, with reviews: { mine, theirs, theirsWritten }
 ```
 
 - The renter reviews the owner and the item (`subjectId` = owner, `itemId` set). The owner reviews the renter (`itemId` null).
 - Only after `completed` and within 14 days of `completedAt` (else `422 REVIEW_WINDOW_CLOSED`). One each: a second try → `409 ALREADY_REVIEWED`. Anyone outside the booking → `404`. `rating` is a whole number 1–5 (else `400 VALIDATION_FAILED`).
-- **Hidden until both have reviewed or the 14 days pass**, so neither side can copy or answer the other's review. `visible` says which it is.
+- **Hidden until both have reviewed or the 14 days pass**, so neither side can copy or answer the other's review: `reviews.theirs` is null meanwhile and `theirsWritten` says one exists.
 - No editing or deleting in MVP. Admins can hide a review in P2.
 - `allowedActions` includes `review` while it can still be written.
 
@@ -460,7 +439,7 @@ Designed, not built. Uses the `reviews` table as it is.
   "nextCursor": null, "total": 31, "rating": 4.8 }
 ```
 
-Authors show as first name and last initial only. The item's `rating` and `reviewCount` in search and detail come from these visible renter reviews.
+Authors show as first name and last initial only. The item's and the person's `rating` and `reviewCount` are recomputed on every review (hidden ones included, for now).
 
 ## Chat and notifications — P2 (FR-26 to FR-28)
 
@@ -493,11 +472,13 @@ All under `/admin`, role `admin` only.
 | GET | `/admin/items?status=pending_review` | Moderation queue, oldest first (first come, first reviewed) |
 | POST | `/admin/items/:id/approve` · `/reject` | `{ "reason" }` on reject |
 | GET | `/admin/kyc?status=pending` · POST `/admin/kyc/:userId/approve` · `/reject` | Mock KYC |
-| GET | `/admin/disputes?status=open` · POST `/admin/disputes/:id/resolve` | `{ "ownerKeepsPaise", "note" }` → booking `completed`, refund the rest |
-| POST | `/admin/users/:id/block` · `/unblock` | Blocking pauses listings and cancels open requests |
+| GET | `/admin/disputes?status=open\|resolved&limit=&cursor=` | Built. Open disputes oldest first (default), resolved newest first: `{ data: [{ …booking list fields, lateFeePaise, dispute: { status, openedBy: renter\|owner, reason, claimPaise, ownerKeepsPaise, createdAt, resolvedAt } }], nextCursor }`. Decide with POST `/admin/bookings/:id/dispute/resolve` `{ "ownerKeepsPaise", "note" }` → booking `completed`, the rest of the deposit refunded |
+| POST | `/admin/users/:id/block` · `/unblock` | Blocking pauses listings and cancels open requests. `409 CANNOT_BLOCK_SELF` for your own account, `409 CANNOT_BLOCK_ADMIN` for any admin |
 | GET | `/admin/reports?reason=&limit=&cursor=` | Built. Every listing report, newest first: `{ data: [{ id, reason, details, createdAt, reporter: { id, email, name, blocked }, item: { id, slug, title, status, ownerId, deleted } }], nextCursor }` |
 | GET | `/admin/items/:id/reports?reason=&limit=&cursor=` | Built. The same, for one listing (404 if it doesn't exist) |
 | GET | `/admin/users?q=&status=all\|active\|blocked&role=user\|admin&limit=&cursor=` | Built. Newest accounts first; `q` (2–100 chars) matches part of the email, name or phone, any case; deleted accounts left out. `{ data: [{ id, email, name, phone, role, area, kycStatus, strikes, emailVerified, phoneVerified, googleConnected, blocked, blockedAt, createdAt, listingCount, reportsMade }], nextCursor }` |
+| GET | `/admin/bookings?status=&q=&limit=&cursor=` | Built. Every booking, newest first; `status` is one booking status, `q` (2–100 chars) matches the code, item title or either party's email. Stale requests and approvals are expired first. `{ data: [{ id, code, status, from, to, days, handover, totalPaise, depositPaise, expiresAt, createdAt, item: { id, slug, title, area, coverPhotoUrl }, renter, owner, disputeStatus }], nextCursor }`, where `renter`/`owner` are `{ id, name, email, phone, blocked }` |
+| GET | `/admin/bookings/:id` | Built. One booking (404 if unknown): the list fields plus `prices` (incl. `commissionPaise`, `payoutPaise`), full `deliveryAddress`, `times`, `cancellation: { by, reason }`, `dispute`, `events` (status history with actor), `payments` and `photos` (pickup and return, `{ id, stage, url, takenAt, by }`) |
 
 ## Background jobs (BullMQ on Redis)
 

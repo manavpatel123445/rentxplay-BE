@@ -167,6 +167,20 @@ describe("POST /api/v1/auth/signup", () => {
     expect(await prisma.user.count({ where: { email } })).toBe(0);
   });
 
+  test("parallel wrong passwords can't get more than 5 tries", async () => {
+    const email = newEmail();
+    await startSignUp(email);
+    const token = await finishSignupToken(email);
+
+    const burst = await Promise.all(Array.from({ length: 12 }, () => confirmSignup(app, { token, password: "not-mine-1" })));
+    expect(burst.filter((res) => res.status === 401)).toHaveLength(5);
+    expect(burst.filter((res) => res.status === 400)).toHaveLength(7);
+
+    const right = await confirmSignup(app, { token, password: PASSWORD });
+    expect([right.status, errorOf(right).code]).toEqual([400, "INVALID_LINK"]);
+    expect(await prisma.user.count({ where: { email } })).toBe(0);
+  });
+
   test("the link works once", async () => {
     const email = newEmail();
     await startSignUp(email);

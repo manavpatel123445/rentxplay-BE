@@ -33,7 +33,7 @@ function safeForLogs(err: unknown): unknown {
 }
 
 /** Last middleware: turns thrown errors into JSON and hides details in production. */
-export const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, _next) => {
+export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next) => {
   if (err instanceof HttpError) {
     const body: ApiError = { error: { code: err.code, message: err.message, ...(err.fields && { fields: err.fields }) } };
     if (err.headers) res.set(err.headers);
@@ -42,7 +42,7 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, _next
   }
 
   const status = statusOf(err);
-  if (status >= 500) console.error(safeForLogs(err));
+  if (status >= 500) console.error(`[request ${req.requestId ?? "-"}]`, safeForLogs(err));
 
   const body: ApiError = {
     error: {

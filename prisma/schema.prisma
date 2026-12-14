@@ -77,6 +77,8 @@ enum PaymentKind {
   refund
   deposit_refund
   deposit_claim
+  /// The owner's share of the rent, sent to their Route linked account (held until the return).
+  owner_transfer
 
   @@map("payment_kind")
 }
@@ -86,6 +88,8 @@ enum PaymentStatus {
   pending
   succeeded
   failed
+  /// An owner transfer taken back in full (cancellation before pickup).
+  reversed
 
   @@map("payment_status")
 }
@@ -107,33 +111,35 @@ enum DisputeStatus {
 // ── Identity ─────────────────────────────────────────────────────────────
 
 model User {
-  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   /// Collected after sign-up (PATCH /me).
-  name            String?
-  email           String    @unique @db.Citext
+  name              String?
+  email             String    @unique @db.Citext
   /// +91XXXXXXXXXX. Added and verified by OTP after sign-up, before the first booking.
-  phone           String?   @unique
-  phoneVerifiedAt DateTime? @map("phone_verified_at") @db.Timestamptz(6)
+  phone             String?   @unique
+  phoneVerifiedAt   DateTime? @map("phone_verified_at") @db.Timestamptz(6)
   /// Null for accounts that sign in only with Google.
-  passwordHash    String?   @map("password_hash")
+  passwordHash      String?   @map("password_hash")
   /// Google's stable user id ("sub"); the link between a Google account and this user.
-  googleSub       String?   @unique @map("google_sub")
+  googleSub         String?   @unique @map("google_sub")
   /// When we last had proof the user owns `email` (Google said email_verified, or an emailed link was used).
-  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(6)
-  role            UserRole  @default(user)
-  kycStatus       KycStatus @default(none) @map("kyc_status")
-  avatarKey       String?   @map("avatar_key")
-  area            String?
-  ratingAvg       Decimal?  @map("rating_avg") @db.Decimal(2, 1)
-  ratingCount     Int       @default(0) @map("rating_count")
+  emailVerifiedAt   DateTime? @map("email_verified_at") @db.Timestamptz(6)
+  role              UserRole  @default(user)
+  kycStatus         KycStatus @default(none) @map("kyc_status")
+  avatarKey         String?   @map("avatar_key")
+  area              String?
+  ratingAvg         Decimal?  @map("rating_avg") @db.Decimal(2, 1)
+  ratingCount       Int       @default(0) @map("rating_count")
   /// Owner cancellations after payment; 3 pause their listings.
-  strikes         Int       @default(0)
+  strikes           Int       @default(0)
+  /// Razorpay Route linked account (acc_…) the owner's payouts go to. Mocked in test mode.
+  razorpayAccountId String?   @map("razorpay_account_id")
   /// Hours the owner usually takes to reply (cached).
-  replyHours      Int?      @map("reply_hours")
-  blockedAt       DateTime? @map("blocked_at") @db.Timestamptz(6)
-  deletedAt       DateTime? @map("deleted_at") @db.Timestamptz(6)
-  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  replyHours        Int?      @map("reply_hours")
+  blockedAt         DateTime? @map("blocked_at") @db.Timestamptz(6)
+  deletedAt         DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   refreshTokens   RefreshToken[]
   emailTokens     EmailToken[]
@@ -155,19 +161,19 @@ model User {
 }
 
 model RefreshToken {
-  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId     String    @map("user_id") @db.Uuid
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
   /// SHA-256 of the token; the token itself is never stored.
-  tokenHash  String    @unique @map("token_hash")
-  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
-  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
-  replacedBy String?   @map("replaced_by") @db.Uuid
+  tokenHash   String    @unique @map("token_hash")
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt   DateTime? @map("revoked_at") @db.Timestamptz(6)
+  replacedBy  String?   @map("replaced_by") @db.Uuid
   /// Set when this replaced token used its one parallel-refresh grace (see tokens.ts).
   graceUsedAt DateTime? @map("grace_used_at") @db.Timestamptz(6)
-  userAgent  String?   @map("user_agent")
-  ip         String?
-  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt  DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  userAgent   String?   @map("user_agent")
+  ip          String?
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -307,8 +313,8 @@ model Item {
   createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  owner    User        @relation(fields: [ownerId], references: [id])
-  category Category    @relation(fields: [categoryId], references: [id])
+  owner    User         @relation(fields: [ownerId], references: [id])
+  category Category     @relation(fields: [categoryId], references: [id])
   photos   ItemPhoto[]
   blocks   ItemBlock[]
   bookings Booking[]
@@ -408,6 +414,7 @@ model Booking {
   reviews        Review[]
   dispute        Dispute?
   messages       Message[]
+  reminders      BookingReminder[]
 
   @@index([renterId, status, startDate(sort: Desc)])
   @@index([ownerId, status, createdAt(sort: Desc)])
@@ -435,18 +442,33 @@ model BookingEvent {
 }
 
 model Payment {
-  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  bookingId         String        @map("booking_id") @db.Uuid
-  kind              PaymentKind
-  amountPaise       Int           @map("amount_paise")
-  status            PaymentStatus @default(created)
-  razorpayOrderId   String?       @unique @map("razorpay_order_id")
-  razorpayPaymentId String?       @unique @map("razorpay_payment_id")
-  razorpayRefundId  String?       @unique @map("razorpay_refund_id")
-  idempotencyKey    String        @unique @map("idempotency_key")
-  failureReason     String?       @map("failure_reason")
-  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt         DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                 String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId          String        @map("booking_id") @db.Uuid
+  kind               PaymentKind
+  amountPaise        Int           @map("amount_paise")
+  status             PaymentStatus @default(created)
+  razorpayOrderId    String?       @unique @map("razorpay_order_id")
+  razorpayPaymentId  String?       @unique @map("razorpay_payment_id")
+  razorpayRefundId   String?       @unique @map("razorpay_refund_id")
+  /// Route transfer (owner_transfer, deposit_claim) and its reversal, if any.
+  razorpayTransferId String?       @unique @map("razorpay_transfer_id")
+  razorpayReversalId String?       @unique @map("razorpay_reversal_id")
+  /// The linked account a transfer went to.
+  razorpayAccountId  String?       @map("razorpay_account_id")
+  /// Transfers: hold the money at Razorpay until the return is confirmed.
+  onHold             Boolean       @default(false) @map("on_hold")
+  /// Transfers: the part taken back from the owner (cancellation refunds).
+  reversedPaise      Int           @default(0) @map("reversed_paise")
+  releasedAt         DateTime?     @map("released_at") @db.Timestamptz(6)
+  /// Why this money moved, e.g. "renter cancelled 30h before pickup".
+  note               String?
+  /// One key per money movement (charge:<booking>, refund:cancel:<booking>…): a repeat is a no-op.
+  idempotencyKey     String        @unique @map("idempotency_key")
+  failureReason      String?       @map("failure_reason")
+  /// Failed tries at Razorpay. At 5 the row is marked failed and needs support.
+  attempts           Int           @default(0)
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   booking Booking @relation(fields: [bookingId], references: [id])
 
@@ -482,6 +504,19 @@ model HandoverPhoto {
 
   @@index([bookingId, stage])
   @@map("handover_photos")
+}
+
+/// One row per reminder email sent for a booking, so overlapping sweeps send each one once.
+model BookingReminder {
+  bookingId String   @map("booking_id") @db.Uuid
+  /// pickup_tomorrow, return_24h, return_2h, overdue
+  kind      String
+  sentAt    DateTime @default(now()) @map("sent_at") @db.Timestamptz(6)
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@id([bookingId, kind])
+  @@map("booking_reminders")
 }
 
 model Review {

@@ -12,6 +12,7 @@ import { PrismaClient } from "../generated/prisma/client.ts";
  */
 const pool = new pg.Pool({
   connectionString: env.databaseUrl,
+  max: env.dbPoolMax,
   // @types/pg types this as returning void, but pg-pool awaits the returned promise.
   // eslint-disable-next-line @typescript-eslint/no-misused-promises
   onConnect: async (client) => {
@@ -43,4 +44,9 @@ export async function databaseIsReachable(timeoutMs = 2000): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** Closes the pool on shutdown, so the database frees this process's connections at once. */
+export async function closeDatabase(): Promise<void> {
+  await prisma.$disconnect();
 }

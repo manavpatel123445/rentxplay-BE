@@ -65,13 +65,13 @@ const postUpload = (token: string, body: Record<string, unknown>) =>
 describe("POST /api/v1/uploads/item-photos", () => {
   test("requires authentication and verified email", async () => {
     expect((await request(app).post("/api/v1/uploads/item-photos").send({ count: 1, contentTypes: ["image/jpeg"] })).status).toBe(401);
-    const unverified = await postUpload(unverifiedToken, { count: 1, contentTypes: ["image/jpeg"] });
+    const unverified = await postUpload(unverifiedToken, { count: 1, contentTypes: ["image/jpeg"], contentLengths: [1024] });
     expect([unverified.status, errorCode(unverified)]).toEqual([403, "EMAIL_NOT_VERIFIED"]);
   });
 
   test("answers 503 UPLOAD_UNAVAILABLE when no provider is configured and local stub is off", async () => {
     configureUploadsForTests({ cloudinary: undefined, s3: undefined, allowLocalStub: false });
-    const res = await postUpload(verifiedToken, { count: 1, contentTypes: ["image/jpeg"] });
+    const res = await postUpload(verifiedToken, { count: 1, contentTypes: ["image/jpeg"], contentLengths: [1024] });
     expect([res.status, errorCode(res)]).toEqual([503, "UPLOAD_UNAVAILABLE"]);
   });
 
@@ -88,6 +88,7 @@ describe("POST /api/v1/uploads/item-photos", () => {
     const res = await postUpload(verifiedToken, {
       count: 2,
       contentTypes: ["image/jpeg", "image/webp"],
+      contentLengths: [1024, 2048],
     });
     expect(res.status).toBe(201);
     const items = uploadListBody.parse(res.body).data;
@@ -102,10 +103,11 @@ describe("POST /api/v1/uploads/item-photos", () => {
       expect(entry.fields?.api_key).toBe("123456789012345");
       expect(entry.fields?.allowed_formats).toBe(ext);
       expect(entry.fields?.public_id).toBe(entry.s3Key.replace(/\.(jpg|png|webp)$/, ""));
+      expect(entry.fields?.transformation).toBe("c_limit,h_2400,w_2400");
 
       const expectedSig = createHash("sha1")
         .update(
-          `allowed_formats=${entry.fields?.allowed_formats}&public_id=${entry.fields?.public_id}&timestamp=${entry.fields?.timestamp}${apiSecret}`,
+          `allowed_formats=${entry.fields?.allowed_formats}&public_id=${entry.fields?.public_id}&timestamp=${entry.fields?.timestamp}&transformation=c_limit,h_2400,w_2400${apiSecret}`,
         )
         .digest("hex");
       expect(entry.fields?.signature).toBe(expectedSig);
@@ -147,14 +149,14 @@ describe("POST /api/v1/uploads/item-photos", () => {
 
   test("supports local dev stub when explicitly enabled outside production", async () => {
     configureUploadsForTests({ allowLocalStub: true });
-    const res = await postUpload(verifiedToken, { count: 1, contentTypes: ["image/png"] });
+    const res = await postUpload(verifiedToken, { count: 1, contentTypes: ["image/png"], contentLengths: [1024] });
     expect(res.status).toBe(201);
     const entry = uploadListBody.parse(res.body).data[0];
     expect(entry?.s3Key).toMatch(new RegExp(`^items/${verifiedUserId}/[0-9a-f-]{36}\\.png$`));
     expect(entry?.uploadUrl).toContain("/dev-uploads/items/");
   });
 
-  test("rejects SVG, HTML, invalid counts, mismatched lengths, and oversized files", async () => {
+  test("rejects SVG, HTML, invalid counts, missing or mismatched sizes, and oversized files", async () => {
     configureUploadsForTests({ allowLocalStub: true });
     const cases: Record<string, unknown>[] = [
       { count: 1, contentTypes: ["image/svg+xml"] },
@@ -164,6 +166,9 @@ describe("POST /api/v1/uploads/item-photos", () => {
       { count: 9, contentTypes: Array.from({ length: 9 }, () => "image/jpeg") },
       { count: 2, contentTypes: ["image/jpeg"] },
       { count: 1, contentTypes: ["image/jpeg"], contentLengths: [5 * 1024 * 1024 + 1] },
+      // No sizes: the signed URL couldn't cap the file.
+      { count: 1, contentTypes: ["image/jpeg"] },
+      { count: 2, contentTypes: ["image/jpeg", "image/png"], contentLengths: [1024] },
     ];
     for (const body of cases) {
       const res = await postUpload(verifiedToken, body);

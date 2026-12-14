@@ -56,7 +56,7 @@ export const resetPasswordMessage = (to: string, url: string, hasPassword: boole
     [
       hasPassword
         ? `Someone asked to reset the password for your ${APP_NAME} account. Choose a new one with the link below.`
-        : `Someone asked to set a password for your ${APP_NAME} account, which signs in with Google. Choose one with the link below; Google sign-in keeps working too.`,
+        : `Someone asked to set a password for your ${APP_NAME} account, which signs in with Google. Choose one with the link below. Setting it disconnects Google: Gmail and Google Workspace addresses reconnect at your next Google sign-in; other addresses log in with the new password and connect Google again from your account page.`,
       "The link works once and expires in 30 minutes. Using it logs you out on every device.",
     ],
     { label: hasPassword ? "Reset password" : "Set password", url },

@@ -3,6 +3,8 @@ import type { UserRole } from "../generated/prisma/enums.ts";
 declare global {
   namespace Express {
     interface Request {
+      /** Set by the request-id middleware for every request; sent back as X-Request-Id. */
+      requestId?: string;
       /** Set by requireAuth from a valid access token and active session row. */
       auth?: {
         userId: string;

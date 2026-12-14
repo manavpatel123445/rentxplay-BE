@@ -106,12 +106,12 @@ CPU-bound work scales almost linearly with instances. The database routes and `/
 | Stateless requests (auth, sessions, data in Postgres) | ✅ Ready: any instance can serve any request; no sticky sessions needed |
 | Shared rate limits | ⚠️ Supported with `REDIS_URL` (atomic Lua scripts, tested against a mock Redis); must be set before running 2+ instances, and tried against real Redis once |
 | Client IP behind the load balancer | ✅ `TRUST_PROXY` (required in production) |
-| Health checks for the load balancer | ✅ `/health` (alive), `/health/ready` (database); ⚠️ readiness doesn't check Redis yet |
-| Rolling deploys | ✅ graceful shutdown on SIGTERM, request timeouts; ⚠️ the Prisma pool isn't closed explicitly |
-| Database connections | ❌ pool size per instance isn't configurable (node-postgres default 10); instances × 10 must stay under the Supabase pooler limit |
-| Vertical use of a bigger machine | ❌ one process per instance and bcrypt on the main thread; needs native bcrypt + `UV_THREADPOOL_SIZE`, and several processes per machine (cluster / PM2 / more instances) |
-| Deployment config (instance count, autoscaling on CPU, migrations run once per deploy, not per instance) | ❌ no Dockerfile or platform config in the repo yet |
-| Tracing across instances | ⚠️ no request ID or structured logs yet |
+| Health checks for the load balancer | ✅ `/health` (alive), `/health/ready` (database and, when set, Redis; 503 if either is down) |
+| Rolling deploys | ✅ graceful shutdown on SIGTERM, request timeouts; the database pool and Redis are closed on exit |
+| Database connections | ✅ `DB_POOL_MAX` per process (default 10); processes × `DB_POOL_MAX` must stay under the database's limit (Neon's pooled URL allows thousands) |
+| Vertical use of a bigger machine | ✅ native bcrypt (`@node-rs/bcrypt`) off the main thread, `UV_THREADPOOL_SIZE`, and `ecosystem.config.cjs` runs one PM2 process per core |
+| Deployment config (instance count, autoscaling on CPU, migrations run once per deploy, not per instance) | ⚠️ PM2 for one server and the Render guide (one free instance, migrations in the build); no multi-server load balancer or autoscaling yet |
+| Tracing across instances | ✅ every response has `X-Request-Id` (kept from the proxy when well-formed) and every server error is logged with it; ⚠️ no structured (JSON) logs yet |
 | Coming features | Background jobs (BullMQ) must run each job once across instances; Socket.io needs the Redis adapter (both already in the design doc) |
 | The database itself | Single shared Postgres is the last bottleneck: indexes and caching first, then a read replica for search/detail if needed |
 

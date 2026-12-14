@@ -181,6 +181,33 @@ function readS3(): S3Config | undefined {
   return { bucket, region, accessKeyId, secretAccessKey, endpoint };
 }
 
+export type RazorpayConfig = {
+  keyId: string;
+  keySecret: string;
+  webhookSecret: string;
+  /** "mock": transfers to owners are recorded but not sent (Route needs activated linked accounts). */
+  route: "mock" | "live";
+};
+
+/**
+ * Optional Razorpay (test mode only, ADR 0004). All three keys go together; none set: paying answers
+ * 503 PAYMENTS_UNAVAILABLE. Live keys (rzp_live_…) are refused: this project takes no real money.
+ */
+export function readRazorpay(source: NodeJS.ProcessEnv = process.env): RazorpayConfig | undefined {
+  const keyId = source.RAZORPAY_KEY_ID?.trim() || undefined;
+  const keySecret = source.RAZORPAY_KEY_SECRET?.trim() || undefined;
+  const webhookSecret = source.RAZORPAY_WEBHOOK_SECRET?.trim() || undefined;
+  const present = [keyId, keySecret, webhookSecret].filter(Boolean).length;
+  if (present === 0) return undefined;
+  if (!keyId || !keySecret || !webhookSecret) {
+    throw new Error("Set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET and RAZORPAY_WEBHOOK_SECRET together.");
+  }
+  if (!keyId.startsWith("rzp_test_")) throw new Error("RAZORPAY_KEY_ID must be a test-mode key (rzp_test_…). Live keys are not allowed.");
+  const route = source.RAZORPAY_ROUTE?.trim() || "mock";
+  if (route !== "mock" && route !== "live") throw new Error(`RAZORPAY_ROUTE must be mock or live, got "${route}".`);
+  return { keyId, keySecret, webhookSecret, route };
+}
+
 export const env = {
   nodeEnv,
   isProduction,
@@ -189,6 +216,11 @@ export const env = {
   apiBasePath: parseApiBasePath(process.env.API_BASE_PATH),
   /** Pooled connection the app uses (on Supabase: port 6543). */
   databaseUrl: required("DATABASE_URL"),
+  /**
+   * Connections each API process may hold. Processes × this must stay under the database's limit
+   * (Neon's pooled URL allows thousands; a direct Postgres connection often only ~100).
+   */
+  dbPoolMax: readInt("DB_POOL_MAX", process.env.DB_POOL_MAX, 10, 1, 100),
   /**
    * How many proxies sit in front of the API (Render alone: 1; Cloudflare + Render: 2), so
    * req.ip is the real client and rate limits count each client. Required in production.
@@ -269,4 +301,6 @@ export const env = {
     s3: readS3(),
     allowLocalStub: !isProduction && process.env.ALLOW_LOCAL_UPLOAD_STUB === "true",
   },
+  /** Razorpay test mode: booking payments, refunds and Route transfers to owners. */
+  razorpay: readRazorpay(),
 } as const;
