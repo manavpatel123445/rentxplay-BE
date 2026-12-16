@@ -28,7 +28,7 @@ import {
   ownerShareOf,
   webhookSignatureIsValid,
 } from "./payment-rules.ts";
-import { type Razorpay, razorpay } from "./razorpay.ts";
+import { type Razorpay, razorpay, RazorpayError } from "./razorpay.ts";
 
 type Tx = Prisma.TransactionClient;
 
@@ -372,7 +372,7 @@ export async function executePending(bookingId: string): Promise<void> {
     try {
       await executeRow(row, source);
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
+      const reason = error instanceof RazorpayError ? error.detail : error instanceof Error ? error.message : String(error);
       if (error instanceof AwaitingLinkedAccount) {
         if (row.failureReason !== reason) await prisma.payment.update({ where: { id: row.id }, data: { failureReason: reason } });
         continue;

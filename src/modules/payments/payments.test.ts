@@ -12,7 +12,7 @@ import { resetRateLimits } from "../../middlewares/rate-limit.ts";
 import { issueRefreshToken, signAccessToken } from "../auth/tokens.ts";
 import { expireStaleBookings } from "../bookings/bookings.service.ts";
 import { confirmPayment, executePending, MAX_ATTEMPTS, releaseOwnerPayout, retryPendingPayments, settleDeposit } from "./payments.service.ts";
-import { type PaymentGateway, useRazorpayForTests } from "./razorpay.ts";
+import { type PaymentGateway, RazorpayError, useRazorpayForTests } from "./razorpay.ts";
 
 const app = createApp();
 const run = randomUUID().slice(0, 8);
@@ -56,6 +56,10 @@ const gateway: PaymentGateway = {
   },
   refund: async (paymentId, input) => {
     await record("refund", [paymentId, input]);
+    if (loseNext === "refund") {
+      loseNext = null;
+      throw new RazorpayError("Razorpay answered 400 BAD_REQUEST_ERROR: invalid request sent");
+    }
     return { id: next("rfnd"), status: "pending" };
   },
   transfer: async (paymentId, input) => {
@@ -415,6 +419,18 @@ test("a checkout verified after the window closed says it will be refunded", asy
   const res = await post("renter", `/bookings/${id}/pay/verify`, checkoutOf(order.orderId));
   expect([res.status, errorOf(res)]).toEqual([409, "PAYMENT_WINDOW_CLOSED"]);
   expect(await rowOf(`refund:late:${id}`)).toMatchObject({ amountPaise: TOTAL });
+});
+
+test("a refund Razorpay turns down keeps Razorpay's reason and is retried", async () => {
+  const { id } = await paidBooking(190);
+  loseNext = "refund";
+  expect((await post("renter", `/bookings/${id}/cancel`)).status).toBe(200);
+  expect(await rowOf(`refund:cancel:${id}`)).toMatchObject({
+    status: "created",
+    attempts: 1,
+    failureReason: "Razorpay answered 400 BAD_REQUEST_ERROR: invalid request sent",
+  });
+  expect((await viewAs("renter", id)).payment).toMatchObject({ refunds: [{ status: "retrying" }] });
 });
 
 test("a transfer whose answer was lost is found, not sent twice", async () => {

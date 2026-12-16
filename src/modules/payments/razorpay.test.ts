@@ -2,7 +2,7 @@ import { describe, expect, test } from "@jest/globals";
 import { z } from "zod";
 import { readRazorpay } from "../../config/env.ts";
 import { HttpError } from "../../lib/http-error.ts";
-import { razorpay, razorpayGateway, useRazorpayForTests, withMockRoute } from "./razorpay.ts";
+import { razorpay, RazorpayError, razorpayGateway, useRazorpayForTests, withMockRoute } from "./razorpay.ts";
 
 type Call = { url: string; method: string; auth: string | null; idempotency: string | null; body: unknown };
 
@@ -64,16 +64,22 @@ describe("Razorpay REST client", () => {
 
   test("errors, network failures and odd answers become 502 PAYMENT_PROVIDER_ERROR", async () => {
     const answers = [
-      { status: 400, json: { error: { code: "BAD_REQUEST_ERROR", description: "nope" } } },
-      { status: 500, json: "oops" },
-      { status: 200, json: { unexpected: true } },
-      new Error("socket hang up"),
-    ];
-    for (const answer of answers) {
+      [{ status: 400, json: { error: { code: "BAD_REQUEST_ERROR", description: "Duplicate receipt found for this refund request." } } }, "Razorpay answered 400 BAD_REQUEST_ERROR: Duplicate receipt found for this refund request."],
+      [{ status: 500, json: "oops" }, "Razorpay answered 500"],
+      [{ status: 200, json: { unexpected: true } }, "Razorpay sent an unexpected response"],
+      [new Error("socket hang up"), "no answer from Razorpay (Error)"],
+    ] as const;
+    for (const [answer, detail] of answers) {
       const gateway = razorpayGateway(keys, fakeFetch(() => answer).impl);
       const error = await gateway.createOrder({ amountPaise: 1, receipt: "x", notes: {} }).catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(HttpError);
-      expect(z.object({ status: z.number(), code: z.string() }).parse(error)).toEqual({ status: 502, code: "PAYMENT_PROVIDER_ERROR" });
+      // Users get the generic message; Razorpay's reason stays on the error for the payment row.
+      expect(z.object({ status: z.number(), code: z.string(), message: z.string() }).parse(error)).toEqual({
+        status: 502,
+        code: "PAYMENT_PROVIDER_ERROR",
+        message: "The payment service didn't answer. Try again in a minute.",
+      });
+      expect(error instanceof RazorpayError && error.detail).toBe(detail);
     }
   });
 

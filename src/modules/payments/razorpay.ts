@@ -51,18 +51,19 @@ export function razorpayGateway(config: { keyId: string; keySecret: string }, fe
       });
     } catch (error) {
       console.error(`razorpay ${method} ${path} failed:`, error);
-      throw providerError();
+      throw providerError(`no answer from Razorpay (${error instanceof Error ? error.name : "network error"})`);
     }
     const json: unknown = await res.json().catch(() => null);
     if (!res.ok) {
       const parsed = errorBody.safeParse(json);
       console.error(`razorpay ${method} ${path} answered ${res.status}:`, parsed.success ? parsed.data.error : json);
-      throw providerError();
+      const why = parsed.success ? [parsed.data.error.code, parsed.data.error.description].filter(Boolean).join(": ") : "";
+      throw providerError(`Razorpay answered ${res.status}${why ? ` ${why}` : ""}`);
     }
     const parsed = schema.safeParse(json);
     if (!parsed.success) {
       console.error(`razorpay ${method} ${path}: unexpected response`, parsed.error.issues);
-      throw providerError();
+      throw providerError("Razorpay sent an unexpected response");
     }
     return parsed.data;
   }
@@ -94,7 +95,20 @@ export function razorpayGateway(config: { keyId: string; keySecret: string }, fe
   };
 }
 
-const providerError = () => new HttpError(502, "PAYMENT_PROVIDER_ERROR", "The payment service didn't answer. Try again in a minute.");
+/**
+ * A failed Razorpay call. Users see the generic message; `detail` keeps Razorpay's own reason (such as
+ * "BAD_REQUEST_ERROR: Duplicate receipt found") for the payment row's failure reason and support.
+ */
+export class RazorpayError extends HttpError {
+  readonly detail: string;
+
+  constructor(detail: string) {
+    super(502, "PAYMENT_PROVIDER_ERROR", "The payment service didn't answer. Try again in a minute.");
+    this.detail = detail;
+  }
+}
+
+const providerError = (detail: string) => new RazorpayError(detail);
 
 const mockId = (prefix: string) => `${prefix}_mock_${randomBytes(7).toString("hex")}`;
 
