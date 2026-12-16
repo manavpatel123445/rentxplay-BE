@@ -296,7 +296,7 @@ Create request body: `title`, `categoryId`, `description`, `inTheBox[]`, `condit
 | GET | `/bookings/:id` | Renter or owner | Detail: item, other person, price snapshot, status timeline, allowed actions (**built**) |
 | POST | `/bookings/:id/approve` | Owner | `requested → approved`, starts the 30-minute payment window (**built**) |
 | POST | `/bookings/:id/reject` | Owner | `requested → rejected` (optional `reason`) (**built**) |
-| POST | `/bookings/:id/cancel` | Renter or owner | Cancel before payment (**built**); after payment with refund rules (with payments) |
+| POST | `/bookings/:id/cancel` | Renter or owner | Cancel before pickup (**built**); after payment the refund rules apply (see Payments) |
 | POST | `/bookings/:id/photos/uploads` | Renter or owner | Upload URLs for pickup and return photos (see [Handover](#handover-pickup-return-complete)) (**built**) |
 | POST | `/bookings/:id/photos` | Renter or owner | Record uploaded photos; the API timestamps them (**built**) |
 | POST | `/bookings/:id/pickup` | Renter or owner | `paid → picked_up` from the pickup day, once a pickup photo exists (**built**) |
@@ -380,25 +380,65 @@ Built in `src/modules/bookings/tracking.service.ts`; the rules (due time, late f
 
 Not built: a renter who never picks up, or an owner who never hands over (the booking stays `paid`; support handles it). Photo URLs are public media URLs with unguessable keys, not signed.
 
-## Payments — MVP (FR-19 to FR-21)
+## Payments — MVP (FR-19 to FR-21) (**built**, Razorpay test mode)
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| POST | `/bookings/:id/payments` | Renter + `Idempotency-Key` | Create a Razorpay order for `totalPaise`; only while `approved` and before `expiresAt` |
-| POST | `/payments/verify` | Renter | Checkout callback: verify the signature, show "paid" at once |
-| POST | `/webhooks/razorpay` | Razorpay signature | Source of truth for payment and refund status |
-| GET | `/bookings/:id/payments` | Renter or owner | Charges and refunds for the booking |
+| POST | `/bookings/:id/pay` | Renter | Open (or reopen) the Razorpay order for the booking; only while `approved` and before `expiresAt` |
+| POST | `/bookings/:id/pay/verify` | Renter | Checkout's handler result: check the signature and ask Razorpay whether the money was captured |
+| POST | `/payments/razorpay/webhook` | Razorpay signature | Source of truth for captures, failures and refunds |
 
-`POST /bookings/:id/payments` → `201 { "paymentId", "razorpayOrderId", "amountPaise", "currency": "INR", "keyId": "rzp_test_…" }`. The client opens Razorpay Checkout with these.
+Limits: 60 pay and verify calls per renter per hour. The webhook sits outside the per-IP API limit.
 
-**Webhook handling:**
+**1. Pay.** `POST /bookings/:id/pay`, no body → `200 { "orderId", "amountPaise", "currency": "INR", "keyId": "rzp_test_…", "expiresAt", "bookingCode" }`. Calling it again returns the same order, so a reload never creates a second one. The amount is rent + 10% service fee + any delivery fee + the refundable deposit. Open Razorpay Checkout with `key: keyId`, `order_id: orderId` and a `timeout` that ends at `expiresAt`.
 
-1. Verify `X-Razorpay-Signature` with the webhook secret over the **raw** body (this route is mounted before `express.json()`).
-2. Insert into `webhook_events` by Razorpay's event id; a duplicate means already handled → `200`.
-3. In one transaction: update `payments`, and on `payment.captured` move the booking `approved → paid` (or, if it already expired, queue an automatic full refund).
-4. Always answer `200` quickly; slow work goes to a queue.
+**2. Verify.** `POST /bookings/:id/pay/verify` with Checkout's handler result `{ "razorpayOrderId", "razorpayPaymentId", "razorpaySignature" }` → `200` and the booking (as `GET /bookings/:id`). The signature only proves the payment was authorised, so the API asks Razorpay for the payment first:
 
-Test mode only until launch: `rzp_test_` keys, no live keys in any environment file.
+- captured → the booking is `paid`;
+- authorised but not captured yet → the booking stays `approved` with `payment.status: "processing"`, "pay" leaves `allowedActions`, and the webhook finishes it. A booking that is still capturing gets up to 15 minutes past `expiresAt` before it expires.
+
+**`payment` on `GET /bookings/:id`:**
+
+```json
+{ "status": "unpaid | processing | paid", "paidPaise": 764000,
+  "refunds": [{ "kind": "booking | deposit", "amountPaise": 120000, "status": "processing | retrying | refunded | failed", "failedAttempts": 0, "note": "…" }],
+  "payout": { "amountPaise": 228000, "status": "scheduled | held | releasing | released | failed | reversed" } }
+```
+
+`refunds` is shown to the renter only (`[]` for the owner); `payout` to the owner only (`null` for the renter). Show "paid" only when the API says so, whatever the browser saw.
+
+**Errors:**
+
+| Status | Code | When |
+| --- | --- | --- |
+| 403 | `FORBIDDEN` | The owner tries to pay |
+| 409 | `INVALID_TRANSITION` | The booking isn't approved yet |
+| 409 | `ALREADY_PAID` | Paid already |
+| 409 | `PAYMENT_PROCESSING` | A payment is being captured: wait instead of paying again |
+| 409 | `PAYMENT_WINDOW_CLOSED` | The 30 minutes ran out (a payment that arrives late is refunded in full) |
+| 409 | `PAYMENT_UNDER_REVIEW` | The last payment didn't match the booking and is being refunded |
+| 409 | `AMOUNT_MISMATCH` | Razorpay reports a different amount; it is refunded |
+| 409 | `ITEM_UNAVAILABLE`, `OWNER_UNAVAILABLE` | The listing or the owner's account can't be rented any more |
+| 400 | `INVALID_SIGNATURE` | Checkout's signature doesn't match |
+| 502 | `PAYMENT_PROVIDER_ERROR` | Razorpay didn't answer, or answered a different amount: try again |
+| 503 | `PAYMENTS_UNAVAILABLE` | The Razorpay keys aren't set on this server |
+
+**Cancelling a paid booking** (`POST /bookings/:id/cancel`, before pickup):
+
+- **Renter cancels:** the rent comes back in full more than 48 hours before the pickup day starts (00:00 India time), half between 24 and 48 hours, none under 24 hours. The deposit and any delivery fee always come back; the 10% service fee is kept. The owner keeps the rent that wasn't refunded, less the 5% commission.
+- **Owner cancels:** the renter gets everything back, the owner gets nothing and a strike. At 3 strikes the owner's live listings are paused and admins can't approve new ones (`409 OWNER_SUSPENDED`).
+
+**Webhook** (`/payments/razorpay/webhook`; subscribe to `payment.captured`, `order.paid`, `payment.failed`, `refund.processed`, `refund.failed`; other events are stored and ignored):
+
+1. Check `X-Razorpay-Signature` with the webhook secret over the **raw** body (mounted before `express.json()`). A wrong signature → `400 INVALID_SIGNATURE`.
+2. Store the event in `webhook_events` by `X-Razorpay-Event-Id`, without the payer's card, contact, email, VPA or bank details. A repeat delivery → `200`, nothing done twice.
+3. `payment.captured` / `order.paid` mark the booking `paid`. A payment that arrives after the window closed, or a second payment for an already paid booking, is refunded from that payment. `payment.failed` reopens "pay" if the failed payment was the one being captured.
+
+**Money movements** are rows in `payments` (charge, refund, deposit refund, deposit claim, owner transfer), each with a unique idempotency key, written in the same transaction as the booking change and sent to Razorpay after it commits. Failed sends are retried by a sweeper up to a cap, then shown as `failed` for support. Refunds carry the row id as Razorpay's `X-Refund-Idempotency` key, and a transfer is looked up by its row id before it is sent again, so a lost answer never moves money twice.
+
+**Owner payouts** go through Razorpay Route: the rent less 5% commission, held until the return is confirmed. `RAZORPAY_ROUTE=mock` (the default) records them without calling Razorpay; `live` needs a Route linked account (`acc_…`) for every owner.
+
+Test mode only until launch: the API refuses to start with a key that isn't `rzp_test_…`.
 
 ## Trust — MVP and P2
 
@@ -470,7 +510,7 @@ All under `/admin`, role `admin` only.
 | --- | --- | --- |
 | GET | `/admin/stats` | Counts of users, live listings, bookings by status, revenue |
 | GET | `/admin/items?status=pending_review` | Moderation queue, oldest first (first come, first reviewed) |
-| POST | `/admin/items/:id/approve` · `/reject` | `{ "reason" }` on reject |
+| POST | `/admin/items/:id/approve` · `/reject` | `{ "reason" }` on reject. Approve answers `409 OWNER_SUSPENDED` when the owner has 3 strikes |
 | GET | `/admin/kyc?status=pending` · POST `/admin/kyc/:userId/approve` · `/reject` | Mock KYC |
 | GET | `/admin/disputes?status=open\|resolved&limit=&cursor=` | Built. Open disputes oldest first (default), resolved newest first: `{ data: [{ …booking list fields, lateFeePaise, dispute: { status, openedBy: renter\|owner, reason, claimPaise, ownerKeepsPaise, createdAt, resolvedAt } }], nextCursor }`. Decide with POST `/admin/bookings/:id/dispute/resolve` `{ "ownerKeepsPaise", "note" }` → booking `completed`, the rest of the deposit refunded |
 | POST | `/admin/users/:id/block` · `/unblock` | Blocking pauses listings and cancels open requests. `409 CANNOT_BLOCK_SELF` for your own account, `409 CANNOT_BLOCK_ADMIN` for any admin |

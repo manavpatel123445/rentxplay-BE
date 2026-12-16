@@ -182,9 +182,9 @@ Monitoring: `pm2 monit` (CPU/memory per process). For alerts later, add an uptim
 
 ## Free alternative: Render + Neon (current staging)
 
-Staging runs for free on **Render** (API, Singapore) with **Neon** Postgres (project `cool-night-67907215`, Singapore, branch `production`). Keep the API and the database in the same region: one booking request runs about ten queries in a row.
+Staging runs for free on **Render** (API, Singapore) with **Neon** Postgres (Singapore, Neon branch `production`). Keep the API and the database in the same region: one booking request runs about ten queries in a row.
 
-**Render web service** (New → Web Service, repo `rentxplay-BE`, branch `dev`, region Singapore, instance Free):
+**Render web service** (New → Web Service, repo `rentxplay-BE`, branch `staging`, region Singapore, instance Free):
 
 | Setting | Value |
 | --- | --- |
@@ -194,11 +194,17 @@ Staging runs for free on **Render** (API, Singapore) with **Neon** Postgres (pro
 
 `--include=dev` is needed because `NODE_ENV=production` would make npm skip TypeScript and the Prisma CLI. Migrations run in the build because Render's pre-deploy step is a paid feature; they use `DATABASE_URL_UNPOOLED` (see `prisma7.config.ts`).
 
-**Environment** (Render → Environment; never commit or paste the values): `NODE_VERSION=24`, `NODE_ENV=production`, `TRUST_PROXY` (see below), `API_BASE_PATH=/api/v1`, `DATABASE_URL` (Neon, pooled), `DATABASE_URL_UNPOOLED` (Neon, direct), `JWT_ACCESS_SECRET` (new, `openssl rand -base64 48`), `BCRYPT_COST=12`, `CORS_ORIGINS` and `WEB_APP_URL` (the staging website, `https://`), `WEB_PROXY_SECRET`, `MEDIA_BASE_URL` and the `CLOUDINARY_*` keys, `GOOGLE_CLIENT_IDS`, `GOOGLE_CLIENT_SECRET`, `RESEND_API_KEY`. Render sets `PORT`.
+**Deploying:** Render builds the `staging` branch, not `dev`. To ship what's on `dev`, fast-forward it: `git push origin dev:staging`. If auto-deploy is off, then Manual Deploy → Deploy latest commit. When a build fails, Render keeps the previous version running, so check that the deploy says **Live**, not just that the site answers.
 
+**`P1002 … advisory lock` in the build:** a connection left over from an earlier migration still holds Prisma's lock. It goes away once Neon closes idle connections; to stop it blocking builds, set `PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK=1` on Render (safe here: only one build runs migrations at a time).
+
+**Environment** (Render → Environment; never commit or paste the values): `NODE_VERSION=24`, `NODE_ENV` (see below), `TRUST_PROXY=1` (see below), `API_BASE_PATH=/api/v1`, `DATABASE_URL` (Neon, pooled), `DATABASE_URL_UNPOOLED` (Neon, direct), `JWT_ACCESS_SECRET` (new, `openssl rand -base64 48`), `BCRYPT_COST=12`, `CORS_ORIGINS` and `WEB_APP_URL` (the staging website, `https://`), `WEB_PROXY_SECRET`, `MEDIA_BASE_URL` and the `CLOUDINARY_*` keys, `GOOGLE_CLIENT_IDS`, `GOOGLE_CLIENT_SECRET`, `RESEND_API_KEY`, `EMAIL_FROM`, and for payments `RAZORPAY_KEY_ID` (`rzp_test_…` only), `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` and `RAZORPAY_ROUTE=mock`. Optional: `DB_POOL_MAX` (default 10). Render sets `PORT`.
+
+- **`NODE_ENV`:** staging runs `development` while the team builds on it: a server error answers with its real message, which helps debugging. Switch to `production` before real users: the API then hides error details and refuses to start without `TRUST_PROXY`, `https://` origins, `EMAIL_FROM`, a strong `JWT_ACCESS_SECRET` and `BCRYPT_COST` of at least 12.
 - **No `SMTP_*` on the free plan:** Render blocks outbound SMTP on free services, and with `SMTP_HOST` set the API would try it first. Resend sends over HTTPS. Without a verified domain Resend delivers only to the Resend account's own address.
 - **`TRUST_PROXY`:** must make the API see each visitor's real IP, or every visitor shares one rate-limit bucket. Check after each change: sign up a throwaway account, then `GET /api/v1/me/sessions` must show your own public IP (not `::1` or a Cloudflare address), and sending a fake `X-Forwarded-For` must not change it.
-- **Sleeping:** free services sleep after 15 minutes without traffic. A free uptime monitor calling `/health` every 10 minutes keeps it awake (one always-on service fits the 750 free hours a month).
+- **Razorpay webhook** (Dashboard, Test mode → Webhooks): URL `https://<Render service URL>/api/v1/payments/razorpay/webhook`, the same secret as `RAZORPAY_WEBHOOK_SECRET`, events `payment.captured`, `order.paid`, `payment.failed`, `refund.processed` and `refund.failed`.
+- **Sleeping:** free services sleep after 15 minutes without traffic. While asleep, unpaid bookings don't expire, failed refunds aren't retried and reminder emails wait, and the first webhook after a sleep can time out (Razorpay retries it). A free uptime monitor calling `/health` every 10 minutes keeps it awake (one always-on service fits the 750 free hours a month).
 
 **Neon:** connection strings come from `neon env pull --file .env.neon -s postgres` (git-ignored); `.neon` links the folder to the project. Never pull into `.env`, which points at the local database used by tests. Run a command against staging with `set -a && . ./.env.neon && set +a` first (migrations then use Neon's direct URL).
 
