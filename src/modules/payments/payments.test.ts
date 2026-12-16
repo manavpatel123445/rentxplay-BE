@@ -11,7 +11,7 @@ import { addDays, todayInKolkata } from "../../lib/dates.ts";
 import { resetRateLimits } from "../../middlewares/rate-limit.ts";
 import { issueRefreshToken, signAccessToken } from "../auth/tokens.ts";
 import { expireStaleBookings } from "../bookings/bookings.service.ts";
-import { confirmPayment, executePending, MAX_ATTEMPTS, releaseOwnerPayout, retryPendingPayments, settleDeposit } from "./payments.service.ts";
+import { confirmPayment, executePending, MAX_ATTEMPTS, reconcileCharges, releaseOwnerPayout, RETRY_AFTER_MS, retryPendingPayments, settleDeposit } from "./payments.service.ts";
 import { type PaymentGateway, RazorpayError, useRazorpayForTests } from "./razorpay.ts";
 
 const app = createApp();
@@ -30,6 +30,8 @@ const calls: Call[] = [];
 let failNext: keyof PaymentGateway | null = null;
 /** The next call of this kind goes through at "Razorpay" but its answer is lost (a timeout). */
 let loseNext: keyof PaymentGateway | null = null;
+/** Payments "Razorpay" holds per order, for reconcileCharges (the webhook and verify never came). */
+const paymentsByOrder = new Map<string, { id: string; status: string; amount: number }[]>();
 /** Transfers "Razorpay" holds, by our row id in their notes. */
 const transfersByRow = new Map<string, string>();
 let seq = 0;
@@ -73,7 +75,8 @@ const gateway: PaymentGateway = {
     }
     return { id };
   },
-  // Not recorded, like fetchPayment: it only reads.
+  // Not recorded, like fetchPayment: they only read.
+  orderPayments: (orderId) => Promise.resolve(paymentsByOrder.get(orderId) ?? []),
   findTransfer: (_paymentId, rowId) => {
     const id = transfersByRow.get(rowId);
     return Promise.resolve(id === undefined ? null : { id });
@@ -110,7 +113,7 @@ async function post(who: keyof typeof users, path: string, body: object = {}) {
 
 const orderBody = z.object({ orderId: z.string(), amountPaise: z.number(), currency: z.literal("INR"), keyId: z.string(), expiresAt: z.string(), bookingCode: z.string() });
 const paymentBody = z.object({
-  status: z.enum(["paid", "processing", "unpaid"]),
+  status: z.enum(["paid", "processing", "unpaid", "refunding", "refunded", "refund_failed"]),
   paidPaise: z.number(),
   refunds: z.array(z.object({ kind: z.string(), amountPaise: z.number(), status: z.string(), note: z.string().nullable() })),
   payout: z.object({ amountPaise: z.number(), status: z.string() }).nullable(),
@@ -421,6 +424,80 @@ test("a checkout verified after the window closed says it will be refunded", asy
   expect(await rowOf(`refund:late:${id}`)).toMatchObject({ amountPaise: TOTAL });
 });
 
+test("a capture nobody reported is found at Razorpay: too late, so it is refunded in full", async () => {
+  const id = await approvedBooking(230);
+  const order = await pay(id);
+  // The renter closed the page after paying and the webhook never came; the window and its grace ran out.
+  await prisma.booking.update({ where: { id }, data: { expiresAt: new Date(Date.now() - 20 * 60_000) } });
+  expect(await expireStaleBookings({ id })).toBe(1);
+  const paymentId = next("pay");
+  paymentsByOrder.set(order.orderId, [{ id: paymentId, status: "captured", amount: TOTAL }]);
+  calls.length = 0;
+  expect(await reconcileCharges()).toBe(1);
+  expect(await rowOf(`refund:late:${id}`)).toMatchObject({ amountPaise: TOTAL });
+  await settleBackground();
+  expect(calls).toMatchObject([{ op: "refund", args: [paymentId, { amountPaise: TOTAL }] }]);
+  // Expired, and the money goes back: never shown as paid.
+  expect(await viewAs("renter", id)).toMatchObject({ status: "expired", payment: { status: "refunding", paidPaise: TOTAL } });
+  // Already confirmed: later sweeps leave it alone.
+  expect(await reconcileCharges()).toBe(0);
+  // The refund gave up after every retry: the renter is told support has to send it.
+  await prisma.payment.update({ where: { idempotencyKey: `refund:late:${id}` }, data: { status: "failed" } });
+  expect((await viewAs("renter", id)).payment.status).toBe("refund_failed");
+});
+
+test("a capture is still found after the server slept for hours", async () => {
+  const id = await approvedBooking(260);
+  const order = await pay(id);
+  await prisma.booking.update({ where: { id }, data: { expiresAt: new Date(Date.now() - 20 * 60_000) } });
+  expect(await expireStaleBookings({ id })).toBe(1);
+  const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000);
+  // Expired two hours ago; the charge was checked 10 minutes ago: not due again yet.
+  await prisma.booking.update({ where: { id }, data: { updatedAt: hoursAgo(2) } });
+  await prisma.payment.update({ where: { razorpayOrderId: order.orderId }, data: { updatedAt: new Date(Date.now() - 10 * 60_000) } });
+  paymentsByOrder.set(order.orderId, [{ id: next("pay"), status: "captured", amount: TOTAL }]);
+  expect(await reconcileCharges()).toBe(0);
+  // An hour since the last check: checked again, and the late payment is refunded.
+  await prisma.payment.update({ where: { razorpayOrderId: order.orderId }, data: { updatedAt: hoursAgo(1.5) } });
+  expect(await reconcileCharges()).toBe(1);
+  expect(await rowOf(`refund:late:${id}`)).toMatchObject({ amountPaise: TOTAL });
+});
+
+test("a payment that failed at capture reopens paying without its webhook", async () => {
+  const id = await approvedBooking(270);
+  const order = await pay(id);
+  const checkout = checkoutOf(order.orderId);
+  paymentStatus = "authorized";
+  expect((await post("renter", `/bookings/${id}/pay/verify`, checkout)).status).toBe(200);
+  expect((await viewAs("renter", id)).payment.status).toBe("processing");
+  // Near the end of the window, Razorpay says the payment failed; the payment.failed webhook never came.
+  await prisma.booking.update({ where: { id }, data: { expiresAt: new Date(Date.now() + 60_000) } });
+  paymentsByOrder.set(order.orderId, [{ id: checkout.razorpayPaymentId, status: "failed", amount: TOTAL }]);
+  expect(await reconcileCharges()).toBe(0);
+  expect(await rowOf(`charge:${id}`)).toMatchObject({ status: "created", razorpayPaymentId: null, failureReason: "payment failed" });
+  expect((await viewAs("renter", id)).payment.status).toBe("unpaid");
+  expect((await post("renter", `/bookings/${id}/pay`)).status).toBe(200);
+});
+
+test("failed refunds wait longer between tries, over days", async () => {
+  const { id } = await paidBooking(250);
+  failNext = "refund";
+  expect((await post("renter", `/bookings/${id}/cancel`)).status).toBe(200);
+  await settleBackground();
+  const key = `refund:cancel:${id}`;
+  expect(await rowOf(key)).toMatchObject({ status: "created", attempts: 1 });
+  const age = (ms: number) => prisma.payment.update({ where: { idempotencyKey: key }, data: { updatedAt: new Date(Date.now() - ms) } });
+  calls.length = 0;
+  await age((RETRY_AFTER_MS[1] ?? 0) - 60_000);
+  await retryPendingPayments();
+  expect(opsOf()).toEqual([]);
+  await age((RETRY_AFTER_MS[1] ?? 0) + 60_000);
+  await retryPendingPayments();
+  expect(opsOf()).toEqual(["refund"]);
+  expect(MAX_ATTEMPTS).toBe(RETRY_AFTER_MS.length);
+  expect(RETRY_AFTER_MS.reduce((sum, wait) => sum + wait, 0)).toBeGreaterThan(3 * 24 * 3_600_000);
+});
+
 test("a refund Razorpay turns down keeps Razorpay's reason and is retried", async () => {
   const { id } = await paidBooking(190);
   loseNext = "refund";
@@ -535,8 +612,12 @@ describe("webhooks", () => {
     const refund = await rowOf(`refund:cancel:${id}`);
     await webhook({ event: "refund.failed", test_run: run, payload: { refund: { entity: { id: refund.razorpayRefundId } } } });
     // Back in the queue for the sweeper, as a fresh refund.
-    expect(await rowOf(`refund:cancel:${id}`)).toMatchObject({ status: "created", attempts: 1, razorpayRefundId: null });
+    expect(await rowOf(`refund:cancel:${id}`)).toMatchObject({ status: "created", attempts: 1, razorpayRefundId: null, refundRound: 1 });
     expect((await viewAs("renter", id)).payment.refunds).toMatchObject([{ status: "retrying" }]);
+    // A new round is a new refund: Razorpay would replay a reused key and reject a reused receipt.
+    calls.length = 0;
+    await executePending(id);
+    expect(calls).toMatchObject([{ op: "refund", args: [checkout.razorpayPaymentId, { receipt: `${refund.id}-r1`, idempotencyKey: `${refund.id}-r1` }] }]);
     // The last allowed failure: support has to step in.
     const last = next("rfnd");
     await prisma.payment.update({ where: { id: refund.id }, data: { attempts: MAX_ATTEMPTS - 1, razorpayRefundId: last } });

@@ -465,8 +465,11 @@ model Payment {
   /// One key per money movement (charge:<booking>, refund:cancel:<booking>…): a repeat is a no-op.
   idempotencyKey     String        @unique @map("idempotency_key")
   failureReason      String?       @map("failure_reason")
-  /// Failed tries at Razorpay. At 5 the row is marked failed and needs support.
+  /// Failed tries at Razorpay. At MAX_ATTEMPTS (payments.service.ts) the row is marked failed and needs support.
   attempts           Int           @default(0)
+  /// Refunds: how many times Razorpay reported the refund failed. Each round sends a new refund with
+  /// its own idempotency key and receipt (row id, then row id + "-r<round>").
+  refundRound        Int           @default(0) @map("refund_round")
   createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 

@@ -19,6 +19,8 @@ export interface PaymentGateway {
    * `idempotencyKey` (our row id): Razorpay answers a repeat with the first refund instead of a second.
    */
   refund(paymentId: string, input: { amountPaise: number; receipt: string; notes: Notes; idempotencyKey: string }): Promise<{ id: string; status: string }>;
+  /** Every payment made against an order, newest first: finds a capture whose webhook never came. */
+  orderPayments(orderId: string): Promise<{ id: string; status: string; amount: number }[]>;
   /** Route: the transfer we already made from this payment for row `rowId` (by its notes), if any. */
   findTransfer(paymentId: string, rowId: string): Promise<{ id: string } | null>;
   /** Route: sends part of a captured payment to a linked account, optionally held. */
@@ -76,6 +78,8 @@ export function razorpayGateway(config: { keyId: string; keySecret: string }, fe
       call("POST", `/payments/${encodeURIComponent(paymentId)}/refund`, { amount: amountPaise, speed: "normal", receipt, notes }, z.object({ id: z.string(), status: z.string() }), {
         "X-Refund-Idempotency": idempotencyKey,
       }),
+    orderPayments: async (orderId) =>
+      (await call("GET", `/orders/${encodeURIComponent(orderId)}/payments`, null, z.object({ items: z.array(z.object({ id: z.string(), status: z.string(), amount: z.number() })) }))).items,
     findTransfer: async (paymentId, rowId) => {
       const notes = z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())]).optional();
       const list = await call("GET", `/payments/${encodeURIComponent(paymentId)}/transfers`, null, z.object({ items: z.array(z.object({ id: z.string(), notes })) }));

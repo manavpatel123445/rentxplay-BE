@@ -37,8 +37,13 @@ const bookingNotFound = () => new HttpError(404, "NOT_FOUND", "Booking not found
 /** Razorpay calls under a lock need longer than Prisma's 5-second default. */
 const TX_OPTIONS = { timeout: 20_000, maxWait: 5_000 };
 
+/**
+ * Wait before each retry of a failed refund or transfer, by tries so far. Spread over about four days:
+ * a refund larger than the account's balance can only go once a settlement tops the balance up.
+ */
+export const RETRY_AFTER_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 6 * 3_600_000, 12 * 3_600_000, 24 * 3_600_000, 48 * 3_600_000];
 /** Failed Razorpay tries per refund or transfer before it is marked failed and flagged for support. */
-export const MAX_ATTEMPTS = 5;
+export const MAX_ATTEMPTS = RETRY_AFTER_MS.length;
 
 /** A transfer can't go out until the owner has a Route linked account; not an error worth logging. */
 class AwaitingLinkedAccount extends Error {}
@@ -342,7 +347,7 @@ async function applyEvent(body: WebhookBody) {
       }
       // Failed at Razorpay (e.g. the bank refused it): try again from scratch, up to MAX_ATTEMPTS.
       for (const row of await prisma.payment.findMany({ where, select: { id: true, attempts: true, idempotencyKey: true } })) {
-        await recordFailure(row, `refund ${refund.id} failed at Razorpay`, { razorpayRefundId: null, status: "created" });
+        await recordFailure(row, `refund ${refund.id} failed at Razorpay`, { razorpayRefundId: null, status: "created", refundRound: { increment: 1 } });
       }
       return;
     }
@@ -403,7 +408,10 @@ async function executeRow(row: PendingRow, paymentId: string) {
   if (row.kind === "refund" || row.kind === "deposit_refund") {
     if (row.status !== "created") return;
     // A duplicate payment carries its own id; every other refund comes out of the booking's charge.
-    const refund = await rp.gateway.refund(row.razorpayPaymentId ?? paymentId, { amountPaise: row.amountPaise, receipt: row.id, notes: tags, idempotencyKey: row.id });
+    // Same key and receipt for every try of one round (a lost answer is replayed, never doubled); a new
+    // round after refund.failed is a new refund, since Razorpay rejects a reused receipt.
+    const key = row.refundRound === 0 ? row.id : `${row.id}-r${row.refundRound}`;
+    const refund = await rp.gateway.refund(row.razorpayPaymentId ?? paymentId, { amountPaise: row.amountPaise, receipt: key, notes: tags, idempotencyKey: key });
     // Only while still "created": the refund.processed webhook may already have marked it done.
     await prisma.payment.updateMany({
       where: { id: row.id, status: "created" },
@@ -538,13 +546,29 @@ export async function paymentSummary(bookingId: string, role: "renter" | "owner"
   const rows = await prisma.payment.findMany({
     where: { bookingId },
     orderBy: { createdAt: "asc" },
-    select: { kind: true, status: true, amountPaise: true, reversedPaise: true, onHold: true, note: true, failureReason: true, attempts: true },
+    select: { kind: true, status: true, amountPaise: true, reversedPaise: true, onHold: true, note: true, failureReason: true, attempts: true, idempotencyKey: true },
   });
   const charge = rows.find((row) => row.kind === "charge");
+  // Paid after the booking expired or was cancelled: the money came in but goes straight back.
+  const lateRefund = rows.find((row) => row.idempotencyKey === `refund:late:${bookingId}`);
   const payout = rows.find((row) => row.kind === "owner_transfer");
   return {
-    /** "unpaid" until the API has confirmed the payment, whatever the browser saw; "processing" while Razorpay captures it. */
-    status: charge?.status === "succeeded" ? "paid" : charge?.status === "pending" ? "processing" : "unpaid",
+    /**
+     * "unpaid" until the API has confirmed the payment, whatever the browser saw; "processing" while Razorpay
+     * captures it; "refunding" / "refunded" when it arrived too late and is given back in full, "refund_failed"
+     * when that refund gave up after every retry and support has to send it.
+     */
+    status: lateRefund
+      ? lateRefund.status === "succeeded"
+        ? "refunded"
+        : lateRefund.status === "failed"
+          ? "refund_failed"
+          : "refunding"
+      : charge?.status === "succeeded"
+        ? "paid"
+        : charge?.status === "pending"
+          ? "processing"
+          : "unpaid",
     paidPaise: charge?.status === "succeeded" ? charge.amountPaise : 0,
     refunds:
       role === "renter"
@@ -561,17 +585,23 @@ export async function paymentSummary(bookingId: string, role: "renter" | "owner"
 
 // ── Sweeper ───────────────────────────────────────────────────────────────
 
-/** Retries refunds and transfers whose Razorpay call failed or was interrupted. */
-export async function retryPendingPayments(olderThanMs = 60_000): Promise<number> {
-  const before = new Date(Date.now() - olderThanMs);
+/**
+ * Retries refunds and transfers whose Razorpay call failed or was interrupted, each once its wait in
+ * RETRY_AFTER_MS has passed. `olderThanMs` replaces the waits with one fixed age (tests).
+ */
+export async function retryPendingPayments(olderThanMs?: number): Promise<number> {
+  const now = Date.now();
+  const isDue: Prisma.PaymentWhereInput =
+    olderThanMs === undefined
+      ? { OR: RETRY_AFTER_MS.map((wait, attempts) => ({ attempts, updatedAt: { lte: new Date(now - wait) } })) }
+      : { updatedAt: { lte: new Date(now - olderThanMs) } };
   // With live Route, transfers wait (quietly) until the owner has a linked account; then they go.
   const waitingForAccount: Prisma.PaymentWhereInput | null =
     razorpay().route === "live" ? { kind: { in: ["owner_transfer", "deposit_claim"] }, razorpayAccountId: null, booking: { owner: { razorpayAccountId: null } } } : null;
   const due = await prisma.payment.findMany({
     where: {
       kind: { not: "charge" },
-      updatedAt: { lte: before },
-      OR: [{ status: "created" }, { kind: "owner_transfer", status: "pending", onHold: false }],
+      AND: [isDue, { OR: [{ status: "created" }, { kind: "owner_transfer", status: "pending", onHold: false }] }],
       ...(waitingForAccount && { NOT: waitingForAccount }),
     },
     distinct: ["bookingId"],
@@ -582,13 +612,73 @@ export async function retryPendingPayments(olderThanMs = 60_000): Promise<number
   return due.length;
 }
 
+/**
+ * Asks Razorpay about charges nobody confirmed (the renter closed the page after paying and the webhook
+ * didn't arrive) once their window is about to close or has closed. A captured payment goes through
+ * confirmPayment: the booking is paid, or the money is refunded if it came too late. A payment we
+ * were waiting to capture that failed reopens paying, as the payment.failed webhook would.
+ *
+ * Expired or cancelled bookings are checked every sweep for their first hour, then hourly (by the
+ * charge's updatedAt, touched on each check) for two days, so a server that slept or was down
+ * still finds the payment.
+ */
+export async function reconcileCharges(now = new Date()): Promise<number> {
+  const rp = razorpay();
+  const HOUR = 3_600_000;
+  const ended = { status: { in: ["expired", "cancelled"] } } satisfies Prisma.BookingWhereInput;
+  const charges = await prisma.payment.findMany({
+    where: {
+      kind: "charge",
+      status: { in: ["created", "pending"] },
+      razorpayOrderId: { not: null },
+      createdAt: { gte: new Date(now.getTime() - 2 * 24 * HOUR) },
+      OR: [
+        { booking: { status: "approved", expiresAt: { lte: new Date(now.getTime() + 5 * 60_000) } } },
+        { booking: { ...ended, updatedAt: { gte: new Date(now.getTime() - HOUR) } } },
+        { booking: ended, updatedAt: { lte: new Date(now.getTime() - HOUR) } },
+      ],
+    },
+    select: { id: true, razorpayOrderId: true, status: true, razorpayPaymentId: true },
+    orderBy: { createdAt: "desc" },
+    take: 50,
+  });
+  let confirmed = 0;
+  for (const charge of charges) {
+    const orderId = charge.razorpayOrderId;
+    if (orderId === null) continue;
+    try {
+      const payments = await rp.gateway.orderPayments(orderId);
+      for (const payment of payments) {
+        if (payment.status !== "captured") continue;
+        await confirmPayment({ orderId, paymentId: payment.id, amountPaise: payment.amount });
+        confirmed += 1;
+      }
+      const awaited = charge.status === "pending" ? payments.find((payment) => payment.id === charge.razorpayPaymentId) : undefined;
+      if (awaited?.status === "failed") {
+        await prisma.payment.updateMany({
+          where: { id: charge.id, status: "pending", razorpayPaymentId: awaited.id },
+          data: { status: "created", razorpayPaymentId: null, failureReason: "payment failed" },
+        });
+      }
+      // Checked: the hourly re-check counts from now.
+      await prisma.payment.updateMany({ where: { id: charge.id, status: { in: ["created", "pending"] } }, data: { updatedAt: now } });
+    } catch (error) {
+      console.error(`checking order ${orderId} with Razorpay failed:`, error);
+    }
+  }
+  return confirmed;
+}
+
 /** Every 5 minutes while the server runs, if payments are configured. Returns a stop function. */
 export function startPaymentSweeper(everyMs = 5 * 60_000): () => void {
   const timer = setInterval(() => {
-    retryPendingPayments().catch((error: unknown) => {
+    // Independent: a failed reconcile mustn't hold up due refunds, or the other way round.
+    const report = (what: string) => (error: unknown) => {
       if (error instanceof HttpError && error.code === "PAYMENTS_UNAVAILABLE") return;
-      console.error("payment retry sweep failed:", error);
-    });
+      console.error(`payment ${what} sweep failed:`, error);
+    };
+    reconcileCharges().catch(report("reconcile"));
+    retryPendingPayments().catch(report("retry"));
   }, everyMs);
   timer.unref();
   return () => {

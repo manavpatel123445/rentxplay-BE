@@ -41,6 +41,7 @@ const gateway: PaymentGateway = {
     return Promise.resolve({ id: next("trf") });
   },
   findTransfer: () => Promise.resolve(null),
+  orderPayments: () => Promise.resolve([]),
   releaseTransfer: (transferId) => {
     calls.push({ op: "releaseTransfer", args: [transferId] });
     return Promise.resolve();

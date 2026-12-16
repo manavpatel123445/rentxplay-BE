@@ -400,12 +400,12 @@ Limits: 60 pay and verify calls per renter per hour. The webhook sits outside th
 **`payment` on `GET /bookings/:id`:**
 
 ```json
-{ "status": "unpaid | processing | paid", "paidPaise": 764000,
+{ "status": "unpaid | processing | paid | refunding | refunded | refund_failed", "paidPaise": 764000,
   "refunds": [{ "kind": "booking | deposit", "amountPaise": 120000, "status": "processing | retrying | refunded | failed", "failedAttempts": 0, "note": "…" }],
   "payout": { "amountPaise": 228000, "status": "scheduled | held | releasing | released | failed | reversed" } }
 ```
 
-`refunds` is shown to the renter only (`[]` for the owner); `payout` to the owner only (`null` for the renter). Show "paid" only when the API says so, whatever the browser saw.
+`refunding` / `refunded`: the payment arrived after the booking expired or was cancelled, so it goes back in full; never show these as paid. `refund_failed`: that refund gave up after every retry, so ask the renter to contact support. `refunds` is shown to the renter only (`[]` for the owner); `payout` to the owner only (`null` for the renter). Show "paid" only when the API says so, whatever the browser saw.
 
 **Errors:**
 
@@ -434,7 +434,9 @@ Limits: 60 pay and verify calls per renter per hour. The webhook sits outside th
 2. Store the event in `webhook_events` by `X-Razorpay-Event-Id`, without the payer's card, contact, email, VPA or bank details. A repeat delivery → `200`, nothing done twice.
 3. `payment.captured` / `order.paid` mark the booking `paid`. A payment that arrives after the window closed, or a second payment for an already paid booking, is refunded from that payment. `payment.failed` reopens "pay" if the failed payment was the one being captured.
 
-**Money movements** are rows in `payments` (charge, refund, deposit refund, deposit claim, owner transfer), each with a unique idempotency key, written in the same transaction as the booking change and sent to Razorpay after it commits. Failed sends are retried by a sweeper up to a cap, then shown as `failed` for support. Refunds carry the row id as Razorpay's `X-Refund-Idempotency` key, and a transfer is looked up by its row id before it is sent again, so a lost answer never moves money twice.
+**Money movements** are rows in `payments` (charge, refund, deposit refund, deposit claim, owner transfer), each with a unique idempotency key, written in the same transaction as the booking change and sent to Razorpay after it commits. Failed sends are retried by a sweeper with growing waits (1 minute up to 2 days, 8 tries over about four days, long enough for a settlement to cover a refund larger than the balance), then shown as `failed` for support; each failure stores Razorpay's own reason. A refund Razorpay reports failed (`refund.failed`) is sent again as a new refund with its own key and receipt.
+
+**Missed confirmations:** every 5 minutes the sweeper asks Razorpay about orders without a confirmed payment whose window is about to close or has closed (every sweep for the first hour, then hourly for two days, so a server that slept still finds them; the renter closed the page and the webhook didn't arrive). A captured payment is confirmed then: the booking is paid, or the money is refunded if it came too late. A payment that was being captured and failed reopens paying, as `payment.failed` would. Refunds carry the row id as Razorpay's `X-Refund-Idempotency` key, and a transfer is looked up by its row id before it is sent again, so a lost answer never moves money twice.
 
 **Owner payouts** go through Razorpay Route: the rent less 5% commission, held until the return is confirmed. `RAZORPAY_ROUTE=mock` (the default) records them without calling Razorpay; `live` needs a Route linked account (`acc_…`) for every owner.
 
