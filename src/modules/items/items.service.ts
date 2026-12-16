@@ -2,7 +2,7 @@ import { env } from "../../config/env.ts";
 import type { Prisma } from "../../generated/prisma/client.ts";
 import type { BookingStatus } from "../../generated/prisma/enums.ts";
 import { prisma } from "../../lib/db.ts";
-import { addDays, daysBetween, fromDbDate, toDbDate } from "../../lib/dates.ts";
+import { addDays, daysBetween, fromDbDate, toDbDate, todayInKolkata } from "../../lib/dates.ts";
 import { coarse, distanceKm } from "../../lib/geo.ts";
 import { HttpError } from "../../lib/http-error.ts";
 import { orderByKeys, pageOf, type SortKey, whereAfter } from "../../lib/pagination.ts";
@@ -56,12 +56,19 @@ const cardSelect = {
   price3dPaise: true,
   price7dPaise: true,
   deliveryFeePaise: true,
+  depositPaise: true,
+  minDays: true,
+  maxDays: true,
   ratingAvg: true,
   ratingCount: true,
   popular: true,
   category: { select: { slug: true, name: true } },
   photos: { select: { s3Key: true }, orderBy: { position: "asc" }, take: 1 },
+  owner: { select: { id: true, name: true, kycStatus: true } },
 } satisfies Prisma.ItemSelect;
+
+/** Days ahead that search cards carry booked and blocked days for (the card's calendar). */
+export const CARD_AVAILABILITY_DAYS = 180;
 
 type CardRow = Prisma.ItemGetPayload<{ select: typeof cardSelect }>;
 
@@ -76,6 +83,11 @@ function toCard(item: CardRow) {
     coverPhotoUrl: cover ? mediaUrl(cover.s3Key) : null,
     pricesPaise: pricesOf(item),
     deliveryFeePaise: item.deliveryFeePaise,
+    depositPaise: item.depositPaise,
+    minDays: item.minDays,
+    maxDays: item.maxDays,
+    /** Public: never email or phone. The detail adds rating, rentals and reply time. */
+    owner: { id: item.owner.id, name: item.owner.name, verified: item.owner.kycStatus === "verified" },
     area: item.area,
     /** Phase 2 (search near a point). */
     distanceKm: null,
@@ -134,8 +146,19 @@ export async function searchItems(query: SearchQuery) {
   });
 
   const { page, nextCursor } = pageOf(keys, rows, query.limit);
+  // Booked and blocked days for the whole page in two queries, so a list needs no call per item.
+  const today = todayInKolkata();
+  const window = { from: today, to: addDays(today, CARD_AVAILABILITY_DAYS) };
+  const unavailable = await unavailableDays(
+    page.map((item) => item.id),
+    window,
+  );
   return {
-    data: page.map((item) => ({ ...toCard(item), ...(days !== undefined && { quote: rentFor(pricesOf(item), days) }) })),
+    data: page.map((item) => ({
+      ...toCard(item),
+      ...(days !== undefined && { quote: rentFor(pricesOf(item), days) }),
+      unavailable: unavailable.get(item.id) ?? [],
+    })),
     nextCursor,
   };
 }
@@ -219,31 +242,36 @@ type DateRange = { from: string; to: string };
 export async function getAvailability(idOrSlug: string, window: DateRange) {
   const item = await prisma.item.findFirst({ where: { AND: [visible, byIdOrSlug(idOrSlug)] }, select: { id: true } });
   if (!item) throw itemNotFound();
+  const unavailable = await unavailableDays([item.id], window);
+  return { ...window, unavailable: unavailable.get(item.id) ?? [] };
+}
 
+/** Booked and blocked days of each item between `from` and `to`, sorted, by item id. */
+async function unavailableDays(itemIds: string[], window: DateRange): Promise<Map<string, DateRange[]>> {
+  const byItem = new Map<string, DateRange[]>();
+  if (itemIds.length === 0) return byItem;
   const [blocks, bookings] = await Promise.all([
     prisma.itemBlock.findMany({
-      where: { itemId: item.id, fromDate: { lte: toDbDate(window.to) }, toDate: { gte: toDbDate(window.from) } },
-      select: { fromDate: true, toDate: true },
+      where: { itemId: { in: itemIds }, fromDate: { lte: toDbDate(window.to) }, toDate: { gte: toDbDate(window.from) } },
+      select: { itemId: true, fromDate: true, toDate: true },
     }),
     prisma.booking.findMany({
       where: {
-        itemId: item.id,
+        itemId: { in: itemIds },
         status: { in: ACTIVE_BOOKING },
         startDate: { lte: toDbDate(window.to) },
         endDate: { gt: toDbDate(window.from) },
       },
-      select: { startDate: true, endDate: true },
+      select: { itemId: true, startDate: true, endDate: true },
     }),
   ]);
-
   // The owner's reason for a block is private, and who booked is nobody else's business: ranges only.
-  const unavailable: DateRange[] = [
-    ...blocks.map((block) => ({ from: fromDbDate(block.fromDate), to: fromDbDate(block.toDate) })),
-    // A booking frees its return day, so its last unavailable day is the day before.
-    ...bookings.map((booking) => ({ from: fromDbDate(booking.startDate), to: addDays(fromDbDate(booking.endDate), -1) })),
-  ].sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
-
-  return { ...window, unavailable };
+  const add = (itemId: string, range: DateRange) => byItem.set(itemId, [...(byItem.get(itemId) ?? []), range]);
+  for (const block of blocks) add(block.itemId, { from: fromDbDate(block.fromDate), to: fromDbDate(block.toDate) });
+  // A booking frees its return day, so its last unavailable day is the day before.
+  for (const booking of bookings) add(booking.itemId, { from: fromDbDate(booking.startDate), to: addDays(fromDbDate(booking.endDate), -1) });
+  for (const ranges of byItem.values()) ranges.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+  return byItem;
 }
 
 // ── Quote ─────────────────────────────────────────────────────────────────

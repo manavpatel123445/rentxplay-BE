@@ -248,14 +248,18 @@ Search result item (the shape the web `ItemCard` needs):
   "category": { "slug": "gaming", "name": "Gaming" },
   "coverPhotoUrl": "https://cdn.rentxplay.in/items/…/0.webp",
   "pricesPaise": { "oneDay": 50000, "threePlus": 40000, "sevenPlus": 30000 },
-  "deliveryFeePaise": 10000,
+  "deliveryFeePaise": 10000, "depositPaise": 500000, "minDays": 1, "maxDays": 30,
+  "owner": { "id": "…", "name": "Aarav", "verified": true },
   "area": "Satellite", "distanceKm": 2.1,
   "rating": 4.8, "reviewCount": 31, "popular": true,
-  "quote": { "days": 3, "ratePaise": 40000, "rentPaise": 120000 }
+  "quote": { "days": 3, "ratePaise": 40000, "rentPaise": 120000 },
+  "unavailable": [{ "from": "2026-12-20", "to": "2026-12-22" }]
 }
 ```
 
-`GET /items/:idOrSlug` adds: `description`, `inTheBox`, `condition`, `specs`, all photo URLs, `depositPaise`, `deliveryRadiusKm`, `minDays`, `maxDays`, `owner` (public profile), `rulesNote`, and the first 5 reviews. It never returns `location` or `pickupInstructions`.
+A card has everything a list shows, so a list needs no call per item. `unavailable` holds the booked and blocked days of the next 180 days (India time), the same ranges as `/availability`. `quote` appears only with `from`/`to`.
+
+`GET /items/:idOrSlug` drops `unavailable` and adds: `description`, `inTheBox`, `condition`, `specs`, all photo URLs, `deliveryRadiusKm`, the full `owner` public profile (rating, rentals, reply time), `rulesNote`, and the first 5 reviews. It never returns `location` or `pickupInstructions`.
 
 `POST /items/:id/quote`
 

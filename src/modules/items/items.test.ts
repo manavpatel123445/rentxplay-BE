@@ -49,6 +49,10 @@ const cardFields = {
   coverPhotoUrl: z.url().nullable(),
   pricesPaise: z.strictObject({ oneDay: z.number(), threePlus: z.number(), sevenPlus: z.number() }),
   deliveryFeePaise: z.number().nullable(),
+  depositPaise: z.number().int(),
+  minDays: z.number().int(),
+  maxDays: z.number().int(),
+  owner: z.strictObject({ id: z.uuid(), name: z.string().nullable(), verified: z.boolean() }),
   area: z.string(),
   distanceKm: z.null(),
   rating: z.number().nullable(),
@@ -58,6 +62,7 @@ const cardFields = {
 const cardBody = z.strictObject({
   ...cardFields,
   quote: z.strictObject({ days: z.number(), ratePaise: z.number(), rentPaise: z.number() }).optional(),
+  unavailable: z.array(z.strictObject({ from: z.iso.date(), to: z.iso.date() })),
 });
 const pageBody = z.strictObject({ data: z.array(cardBody), nextCursor: z.string().nullable() });
 // Strict: fails if the exact location, pickup instructions or owner contact details ever leak.
@@ -282,6 +287,19 @@ describe("GET /api/v1/items", () => {
       area: "Satellite",
     });
     expect(page.data[1]?.coverPhotoUrl).toBeNull();
+  });
+
+  test("cards carry what the list shows, booked and blocked days included, so no call per item is needed", async () => {
+    const page = pageBody.parse((await search()).body);
+    const [alpha, beta] = page.data;
+    expect(alpha).toMatchObject({ depositPaise: expect.any(Number), minDays: expect.any(Number), maxDays: expect.any(Number), owner: { verified: expect.any(Boolean) } });
+    // The same days as each item's availability, for the next 180 days.
+    for (const card of [alpha, beta]) {
+      const own = availabilityBody.parse((await request(app).get(`/api/v1/items/${card?.id ?? ""}/availability`).query({ from: today, to: day(180) })).body);
+      expect(card?.unavailable).toEqual(own.unavailable);
+    }
+    expect(alpha?.unavailable).toEqual([{ from: day(10), to: day(12) }]);
+    expect(beta?.unavailable).toEqual([{ from: day(20), to: day(22) }]);
   });
 
   test("filters by group, words in the title or description, delivery and price", async () => {
